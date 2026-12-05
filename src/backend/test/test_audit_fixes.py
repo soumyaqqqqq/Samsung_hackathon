@@ -24,7 +24,7 @@ from starlette.websockets import WebSocketDisconnect
 from agents.emotion import EmotionAgent
 from agents.memory import MemoryAgent
 from agents.voice import VoiceAgent, _sanitize_format
-from config import BatteryMode, ScoringWeights, settings, scoring_weights
+from config import BatteryMode, ScoringWeights, StressLevel, settings, scoring_weights
 from crisis import HELPLINE_MESSAGE, detect_crisis
 from database.sqlite_store import SQLiteStore
 from detection.burnout import BurnoutAgent
@@ -247,6 +247,12 @@ class AgentsAndOrchestratorTests(unittest.TestCase):
         self.assertEqual(BatteryMode.from_level(60), BatteryMode.AWARE)
         self.assertEqual(BatteryMode.from_level(61), BatteryMode.ACTIVE)
         self.assertEqual(BatteryMode.from_level(19), BatteryMode.GHOST)
+
+    def test_stress_level_matches_unified_bands(self):
+        self.assertEqual(StressLevel.label(49.9), "low")
+        self.assertEqual(StressLevel.label(50.0), "medium")
+        self.assertEqual(StressLevel.label(65.0), "high")
+        self.assertEqual(StressLevel.label(75.0), "crisis")
 
 
 class VoiceSanitizationTests(unittest.TestCase):

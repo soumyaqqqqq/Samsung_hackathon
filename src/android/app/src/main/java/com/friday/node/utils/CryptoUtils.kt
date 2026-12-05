@@ -180,10 +180,12 @@ object CryptoUtils {
     }
 
     fun signPayload(json: JSONObject, context: Context?): JSONObject {
-        // sig_ts is inside the signed body so the hub can reject replays older than 300 s.
+        // sig_ts + sig_nonce are inside the signed body so identical same-second frames get distinct
+        // HMAC digests while replays of the captured frame still collide in the hub cache.
         val clean = JSONObject(json.toString()).apply {
             remove("hmac_signature")
             put("sig_ts", (System.currentTimeMillis() + hubClockOffsetMs) / 1000L)
+            put("sig_nonce", java.util.UUID.randomUUID().toString())
         }
         val canonical = canonicalJson(clean)
         val sig = hmacSha256Hex(canonical, getHubHmacSecret(context))
@@ -210,7 +212,7 @@ object CryptoUtils {
     }
 
     fun signAuthHeaders(context: Context?): Pair<String, String> {
-        val ts = (System.currentTimeMillis() / 1000L).toString()
+        val ts = ((System.currentTimeMillis() + hubClockOffsetMs) / 1000L).toString()
         val sig = hmacSha256Hex("friday-auth:$ts", getHubHmacSecret(context))
         return ts to sig
     }

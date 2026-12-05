@@ -43,8 +43,8 @@
     true,
     true
    ],
-   "p": 0.24173332170341175,
-   "score": 24,
+   "p": 0.29194183813118224,
+   "score": 29,
    "band": "STABLE",
    "status": "STABLE",
    "confidence": 0,
@@ -95,8 +95,8 @@
     true,
     true
    ],
-   "p": 0.26994532305005664,
-   "score": 27,
+   "p": 0.3021143865006788,
+   "score": 30,
    "band": "STABLE",
    "status": "STABLE",
    "confidence": 0,
@@ -147,8 +147,8 @@
     true,
     true
    ],
-   "p": 0.315949360516402,
-   "score": 32,
+   "p": 0.32557553551650986,
+   "score": 33,
    "band": "STABLE",
    "status": "STABLE",
    "confidence": 0,
@@ -199,8 +199,8 @@
     true,
     true
    ],
-   "p": 0.36586440898919936,
-   "score": 37,
+   "p": 0.38979235726309697,
+   "score": 39,
    "band": "STABLE",
    "status": "STABLE",
    "confidence": 0,
@@ -251,10 +251,10 @@
     true,
     true
    ],
-   "p": 0.4009039652307545,
-   "score": 40,
-   "band": "STABLE",
-   "status": "STABLE",
+   "p": 0.500993088009217,
+   "score": 50,
+   "band": "ELEVATED",
+   "status": "ELEVATED_STRESS",
    "confidence": 0,
    "learning": true
   }
@@ -303,8 +303,8 @@
     true,
     true
    ],
-   "p": 0.2824259004596224,
-   "score": 28,
+   "p": 0.28919325518911754,
+   "score": 29,
    "band": "STABLE",
    "status": "STABLE",
    "confidence": 0,
@@ -355,7 +355,59 @@
     true,
     true
    ],
-   "p": 0.3134240041147713,
+   "p": 0.2949626897758599,
+   "score": 29,
+   "band": "STABLE",
+   "status": "STABLE",
+   "confidence": 0,
+   "learning": true
+  }
+ },
+ {
+  "input": {
+   "app_switches": 3,
+   "notifications": 5,
+   "typing_cadence_ms": 0,
+   "screen_on_sec": 300,
+   "hour": 2,
+   "focused_app": null,
+   "domain_category": null,
+   "baselines": {}
+  },
+  "expected": {
+   "features": [
+    0.0,
+    0.0,
+    0.0,
+    0.2,
+    0.5,
+    0.0,
+    0.0,
+    0.16666666666666666,
+    0.0,
+    0.49999999999999994,
+    0.8660254037844387,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "present": [
+    false,
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "p": 0.3139466959845767,
    "score": 31,
    "band": "STABLE",
    "status": "STABLE",
@@ -366,58 +418,6 @@
  {
   "input": {
    "app_switches": 3,
-   "notifications": 5,
-   "typing_cadence_ms": 0,
-   "screen_on_sec": 300,
-   "hour": 2,
-   "focused_app": null,
-   "domain_category": null,
-   "baselines": {}
-  },
-  "expected": {
-   "features": [
-    0.0,
-    0.0,
-    0.0,
-    0.2,
-    0.5,
-    0.0,
-    0.0,
-    0.16666666666666666,
-    0.0,
-    0.49999999999999994,
-    0.8660254037844387,
-    0.0,
-    0.0,
-    0.0
-   ],
-   "present": [
-    false,
-    false,
-    false,
-    true,
-    true,
-    true,
-    true,
-    true,
-    true,
-    true,
-    true,
-    true,
-    true,
-    true
-   ],
-   "p": 0.36315189111009905,
-   "score": 36,
-   "band": "STABLE",
-   "status": "STABLE",
-   "confidence": 0,
-   "learning": true
-  }
- },
- {
-  "input": {
-   "app_switches": 3,
    "notifications": 8,
    "typing_cadence_ms": 0,
    "screen_on_sec": 300,
@@ -459,8 +459,8 @@
     true,
     true
    ],
-   "p": 0.41598924310331836,
-   "score": 42,
+   "p": 0.37579297524671706,
+   "score": 38,
    "band": "STABLE",
    "status": "STABLE",
    "confidence": 0,
@@ -511,8 +511,8 @@
     true,
     true
    ],
-   "p": 0.4524045457222316,
-   "score": 45,
+   "p": 0.487395759615058,
+   "score": 49,
    "band": "STABLE",
    "status": "STABLE",
    "confidence": 0,
@@ -563,8 +563,8 @@
     true,
     true
    ],
-   "p": 0.3270143397123543,
-   "score": 33,
+   "p": 0.30283525391950594,
+   "score": 30,
    "band": "STABLE",
    "status": "STABLE",
    "confidence": 0,
@@ -615,8 +615,8 @@
     true,
     true
    ],
-   "p": 0.36044805279579356,
-   "score": 36,
+   "p": 0.30447070830130707,
+   "score": 30,
    "band": "STABLE",
    "status": "STABLE",
    "confidence": 0,
@@ -667,8 +667,8 @@
     true,
     true
    ],
-   "p": 0.4131472183894472,
-   "score": 41,
+   "p": 0.31985073077439413,
+   "score": 32,
    "band": "STABLE",
    "status": "STABLE",
    "confidence": 0,
@@ -719,8 +719,8 @@
     true,
     true
    ],
-   "p": 0.46791415238601014,
-   "score": 47,
+   "p": 0.3831158010357342,
+   "score": 38,
    "band": "STABLE",
    "status": "STABLE",
    "confidence": 0,
@@ -771,7 +771,7 @@
     true,
     true
    ],
-   "p": 0.5049448387793629,
+   "p": 0.5004810513392064,
    "score": 50,
    "band": "ELEVATED",
    "status": "ELEVATED_STRESS",
@@ -823,8 +823,8 @@
     true,
     true
    ],
-   "p": 0.3915662444790493,
-   "score": 39,
+   "p": 0.4006361787930412,
+   "score": 40,
    "band": "STABLE",
    "status": "STABLE",
    "confidence": 0,
@@ -875,8 +875,8 @@
     true,
     true
    ],
-   "p": 0.42740825142031275,
-   "score": 43,
+   "p": 0.39827131635615437,
+   "score": 40,
    "band": "STABLE",
    "status": "STABLE",
    "confidence": 0,
@@ -927,8 +927,8 @@
     true,
     true
    ],
-   "p": 0.482511303901489,
-   "score": 48,
+   "p": 0.40907049116172545,
+   "score": 41,
    "band": "STABLE",
    "status": "STABLE",
    "confidence": 0,
@@ -979,10 +979,10 @@
     true,
     true
    ],
-   "p": 0.5380429993053595,
-   "score": 54,
-   "band": "ELEVATED",
-   "status": "ELEVATED_STRESS",
+   "p": 0.4778289403394932,
+   "score": 48,
+   "band": "STABLE",
+   "status": "STABLE",
    "confidence": 0,
    "learning": true
   }
@@ -1031,8 +1031,8 @@
     true,
     true
    ],
-   "p": 0.5746299241456193,
-   "score": 57,
+   "p": 0.6040074915418435,
+   "score": 60,
    "band": "ELEVATED",
    "status": "ELEVATED_STRESS",
    "confidence": 0,
@@ -1083,10 +1083,10 @@
     true,
     true
    ],
-   "p": 0.4776399238244034,
-   "score": 48,
-   "band": "STABLE",
-   "status": "STABLE",
+   "p": 0.5316559288377557,
+   "score": 53,
+   "band": "ELEVATED",
+   "status": "ELEVATED_STRESS",
    "confidence": 0,
    "learning": true
   }
@@ -1135,8 +1135,8 @@
     true,
     true
    ],
-   "p": 0.5146957660998396,
-   "score": 51,
+   "p": 0.5370344235747211,
+   "score": 54,
    "band": "ELEVATED",
    "status": "ELEVATED_STRESS",
    "confidence": 0,
@@ -1187,8 +1187,8 @@
     true,
     true
    ],
-   "p": 0.5698526514141572,
-   "score": 57,
+   "p": 0.5496604173264269,
+   "score": 55,
    "band": "ELEVATED",
    "status": "ELEVATED_STRESS",
    "confidence": 0,
@@ -1239,7 +1239,7 @@
     true,
     true
    ],
-   "p": 0.6233284501480988,
+   "p": 0.6177387851349162,
    "score": 62,
    "band": "ELEVATED",
    "status": "ELEVATED_STRESS",
@@ -1291,8 +1291,8 @@
     true,
     true
    ],
-   "p": 0.6574610164692165,
-   "score": 66,
+   "p": 0.7335005588129213,
+   "score": 73,
    "band": "FOCUS_SHIELD",
    "status": "ELEVATED_STRESS",
    "confidence": 0,
@@ -1343,10 +1343,10 @@
     true,
     true
    ],
-   "p": 0.4776399238244034,
-   "score": 48,
-   "band": "STABLE",
-   "status": "STABLE",
+   "p": 0.5316559288377557,
+   "score": 53,
+   "band": "ELEVATED",
+   "status": "ELEVATED_STRESS",
    "confidence": 0,
    "learning": true
   }
@@ -1395,8 +1395,8 @@
     true,
     true
    ],
-   "p": 0.5146957660998396,
-   "score": 51,
+   "p": 0.5370344235747211,
+   "score": 54,
    "band": "ELEVATED",
    "status": "ELEVATED_STRESS",
    "confidence": 0,
@@ -1447,8 +1447,8 @@
     true,
     true
    ],
-   "p": 0.5698526514141572,
-   "score": 57,
+   "p": 0.5496604173264269,
+   "score": 55,
    "band": "ELEVATED",
    "status": "ELEVATED_STRESS",
    "confidence": 0,
@@ -1499,7 +1499,7 @@
     true,
     true
    ],
-   "p": 0.6233284501480988,
+   "p": 0.6177387851349162,
    "score": 62,
    "band": "ELEVATED",
    "status": "ELEVATED_STRESS",
@@ -1551,8 +1551,8 @@
     true,
     true
    ],
-   "p": 0.6574610164692165,
-   "score": 66,
+   "p": 0.7335005588129213,
+   "score": 73,
    "band": "FOCUS_SHIELD",
    "status": "ELEVATED_STRESS",
    "confidence": 0,
@@ -1603,8 +1603,8 @@
     true,
     true
    ],
-   "p": 0.6347965596672457,
-   "score": 63,
+   "p": 0.6134217209928059,
+   "score": 61,
    "band": "ELEVATED",
    "status": "ELEVATED_STRESS",
    "confidence": 0,
@@ -1655,8 +1655,8 @@
     true,
     true
    ],
-   "p": 0.42509715137594156,
-   "score": 19,
+   "p": 0.39824987226752934,
+   "score": 18,
    "band": "STABLE",
    "status": "FLOW_STATE",
    "confidence": 0,
@@ -1723,7 +1723,7 @@
     true,
     true
    ],
-   "p": 0.3067487809749993,
+   "p": 0.30985365213858745,
    "score": 31,
    "band": "STABLE",
    "status": "STABLE",
@@ -1775,8 +1775,8 @@
     true,
     true
    ],
-   "p": 0.24173332170341175,
-   "score": 24,
+   "p": 0.2918471441487735,
+   "score": 29,
    "band": "STABLE",
    "status": "STABLE",
    "confidence": 0,
@@ -1843,11 +1843,11 @@
     true,
     true
    ],
-   "p": 0.4112557326680439,
-   "score": 41,
+   "p": 0.33738036128178556,
+   "score": 34,
    "band": "STABLE",
    "status": "STABLE",
-   "confidence": 46,
+   "confidence": 52,
    "learning": false
   }
  },
@@ -1911,11 +1911,11 @@
     true,
     true
    ],
-   "p": 0.4112557326680439,
-   "score": 41,
+   "p": 0.33738036128178556,
+   "score": 34,
    "band": "STABLE",
    "status": "STABLE",
-   "confidence": 6,
+   "confidence": 7,
    "learning": true
   }
  },
@@ -1979,11 +1979,11 @@
     true,
     true
    ],
-   "p": 0.4274160012353314,
-   "score": 43,
+   "p": 0.2510671681757748,
+   "score": 25,
    "band": "STABLE",
    "status": "STABLE",
-   "confidence": 10,
+   "confidence": 12,
    "learning": false
   }
  },
@@ -2047,11 +2047,11 @@
     true,
     true
    ],
-   "p": 0.8788409721689061,
-   "score": 88,
+   "p": 0.9801756863782526,
+   "score": 98,
    "band": "CRITICAL",
    "status": "CRITICAL_OVERLOAD",
-   "confidence": 88,
+   "confidence": 98,
    "learning": false
   }
  },
@@ -2115,11 +2115,11 @@
     true,
     true
    ],
-   "p": 0.2286531940063348,
-   "score": 23,
+   "p": 0.30262762685451633,
+   "score": 30,
    "band": "STABLE",
    "status": "STABLE",
-   "confidence": 77,
+   "confidence": 70,
    "learning": false
   }
  },
@@ -2183,11 +2183,11 @@
     true,
     true
    ],
-   "p": 0.7184548421488243,
-   "score": 72,
-   "band": "FOCUS_SHIELD",
+   "p": 0.6136503256734925,
+   "score": 61,
+   "band": "ELEVATED",
    "status": "ELEVATED_STRESS",
-   "confidence": 72,
+   "confidence": 61,
    "learning": false
   }
  }

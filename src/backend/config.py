@@ -229,18 +229,18 @@ ROUTING_RULES: list[dict[str, Any]] = [
 
 
 class StressLevel:
-    LOW = (0, 40)
-    MEDIUM = (40, 65)
-    HIGH = (65, 85)
-    CRISIS = (85, 100)
+    LOW = (0, 50)
+    MEDIUM = (50, 65)
+    HIGH = (65, 75)
+    CRISIS = (75, 100)
 
     @staticmethod
     def label(score: float) -> str:
-        if score < 40:
+        if score < 50:
             return "low"
         if score < 65:
             return "medium"
-        if score < 85:
+        if score < 75:
             return "high"
         return "crisis"
 

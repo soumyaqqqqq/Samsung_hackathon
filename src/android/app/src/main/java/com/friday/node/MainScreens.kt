@@ -472,6 +472,8 @@ fun AttentionTaskRow(index: Int, task: JSONObject, totalCount: Int, onAttentionC
 fun MindTab(
     scrollState: ScrollState,
     stress: Int,
+    burnoutScoreOverride: Int? = null,
+    burnoutModelSource: String = "MLP-LoRA",
     appSwitches: Int,
     typingCadenceMs: Long,
     notificationsCount: Int,
@@ -500,7 +502,9 @@ fun MindTab(
         appSwitches > 8 -> "Frequent app switching detected. Try to isolate your environment to stay in deep focus."
         else -> "Focus metrics look solid today. Your typing cadence is consistent and app switching is minimal."
     }
-    val burnoutScore = remember(stress) { if (stress == 0) 10f else (stress * 0.7f).coerceIn(10f, 100f) }
+    val burnoutScore = remember(stress, burnoutScoreOverride) {
+        burnoutScoreOverride?.toFloat() ?: if (stress == 0) 10f else (stress * 0.7f).coerceIn(10f, 100f)
+    }
     val fatigueScore = remember(stress, appSwitches, typingCadenceMs) {
         if (stress == 0) 15f else (appSwitches * 6f + typingCadenceMs / 25f).coerceIn(10f, 100f)
     }
@@ -619,8 +623,20 @@ fun MindTab(
         }
 
         // Burnout agent
-        val bTitle = when { stress == 0 -> "Risk: Stable"; burnoutScore >= 60 -> "Risk: High"; burnoutScore >= 35 -> "Risk: Moderate"; else -> "Risk: Low" }
-        val bDesc = when { stress == 0 -> "No active stress patterns detected. Tracking balance."; burnoutScore >= 60 -> "High continuous stress. Prioritize rest cycles immediately."; else -> "Normal sleep cycles, consistent output, and language neutrality." }
+        val bTitle = when {
+            burnoutScoreOverride != null -> "Burnout: ${burnoutScoreOverride}% (${burnoutModelSource})"
+            stress == 0 -> "Risk: Stable (${burnoutModelSource})"
+            burnoutScore >= 60 -> "Risk: High (${burnoutModelSource})"
+            burnoutScore >= 35 -> "Risk: Moderate (${burnoutModelSource})"
+            else -> "Risk: Low (${burnoutModelSource})"
+        }
+        val bDesc = when {
+            burnoutScoreOverride != null && burnoutScoreOverride >= 65 -> "RoBERTa-LoRA detected elevated burnout language/telemetry on-device. Prioritize rest cycles."
+            burnoutScoreOverride != null -> "Scored locally by quantized RoBERTa-Burnout-LoRA without sending notification text off-device."
+            stress == 0 -> "No active stress patterns detected. Tracking balance via on-device MLP-LoRA."
+            burnoutScore >= 60 -> "High continuous stress. Prioritize rest cycles immediately."
+            else -> "Normal sleep cycles, consistent output, and language neutrality."
+        }
         Card(shape = RoundedCornerShape(24.dp), colors = CardDefaults.cardColors(containerColor = ColorBlockPink), modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {

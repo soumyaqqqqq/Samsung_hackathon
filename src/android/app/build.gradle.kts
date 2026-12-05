@@ -54,7 +54,11 @@ android {
     // Shared model spec (src/shared) is read by both the app and the Python hub. Java resources
     // (not assets) so plain JVM unit tests load it the same way as the app.
     sourceSets["main"].resources.srcDir("../../shared")
-    packaging { resources { excludes += "ml_parity_cases.json" } }
+    packaging {
+        resources {
+            excludes += setOf("ml_parity_cases.json", "ml_lora_step_parity.json", "roberta_tokenizer_cases.json")
+        }
+    }
 }
 
 dependencies {
@@ -78,4 +82,5 @@ dependencies {
     debugImplementation(libs.androidx.compose.ui.tooling)
     debugImplementation(libs.androidx.compose.ui.test.manifest)
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.18.0")
 }

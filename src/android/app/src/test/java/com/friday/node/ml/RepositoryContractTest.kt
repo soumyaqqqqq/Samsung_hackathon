@@ -12,7 +12,7 @@ class RepositoryContractTest {
     private fun sample(id: String, ts: Long, label: Int? = null) =
         MlSample(id, ts, DoubleArray(14), BooleanArray(14) { true }, 0.5, label, label?.let { "checkin" }, false)
 
-    private fun model(v: String, at: Long) = MlModel(v, 1, DoubleArray(14), 0.0, "local", at, null, false)
+    private fun model(v: String, at: Long) = MlModel(v, 2, DoubleArray(224), 0.0, "local", at, null, false)
 
     @Test
     fun pruneDropsOldUnlabelledAndCapsLabelled() {

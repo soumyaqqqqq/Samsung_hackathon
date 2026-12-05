@@ -4,6 +4,8 @@ import json
 import math
 import time
 
+from .features import adapter_param_count
+
 CREATE_SAMPLES = """
 CREATE TABLE IF NOT EXISTS ml_samples (
     device_id TEXT, id TEXT, ts INTEGER, payload TEXT,
@@ -80,12 +82,12 @@ def last_training_ts(db, device_id):
 
 
 def latest_weights(db, device_id, spec):
-    """(weights, bias, version): the phone's newest reported model, else the newest hub-trained one, else defaults."""
+    """(weights, bias, version): the phone's newest reported LoRA model, else newest hub-trained, else defaults."""
     with db._lock:
         rows = db._conn.execute(
             "SELECT version, source, weights_json, bias, created_at FROM ml_models WHERE device_id = ?",
             (device_id,)).fetchall()
-    n = len(spec["features"])
+    n = adapter_param_count(spec)
     rows = [r for r in rows if r[1] in _SOURCE_RANK and len(json.loads(r[2])) == n]
     if not rows:
         return spec["defaults"]["weights"], spec["defaults"]["bias"], "default"

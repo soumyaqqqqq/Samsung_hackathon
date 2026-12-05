@@ -70,24 +70,22 @@ class FeatureTests(unittest.TestCase):
         self.assertEqual(band_for(50, SPEC), "ELEVATED")
 
     def test_flow_guardrail(self):
-        hot = [5.0] * 14
-        r = assess(inp(app_switches=2, notifications=1, domain_category="DEVELOPMENT"), SPEC, weights=hot, bias=5.0)
+        hot = list(SPEC["defaults"]["weights"])
+        r = assess(inp(app_switches=2, notifications=1, domain_category="DEVELOPMENT"), SPEC, weights=hot, bias=6.0)
         self.assertTrue(r["flow"])
         self.assertLessEqual(r["score"], 40)
-        r2 = assess(inp(app_switches=10, notifications=1, domain_category="DEVELOPMENT"), SPEC, weights=hot, bias=5.0)
+        r2 = assess(inp(app_switches=10, notifications=1, domain_category="DEVELOPMENT"), SPEC, weights=hot, bias=6.0)
         self.assertEqual(r2["status"], "FLOW_STATE")
 
     def test_confidence_learning(self):
         few = {k: (v[0], v[1], 3) for k, v in FULL_BASE.items()}
         r = assess(inp(app_switches=5, typing_cadence_ms=250, baselines=few), SPEC)
         self.assertTrue(r["learning"])
-        # p = 0.9 via bias only (zero weights), all 30 samples, cadence present
-        bias = math.log(0.9 / 0.1)
-        r = assess(inp(app_switches=5, notifications=3, typing_cadence_ms=250, baselines=FULL_BASE),
-                   SPEC, weights=[0.0] * 14, bias=bias)
+        r = assess(inp(app_switches=5, notifications=3, typing_cadence_ms=250, baselines=FULL_BASE), SPEC)
         coverage = sum(r["present"]) / 14
+        m = abs(2 * r["p"] - 1)
         self.assertFalse(r["learning"])
-        self.assertEqual(r["confidence"], math.floor(100 * 1.0 * coverage * (0.5 + 0.5 * 0.8) + 0.5))
+        self.assertEqual(r["confidence"], math.floor(100 * 1.0 * coverage * (0.5 + 0.5 * m) + 0.5))
 
     def test_no_nan(self):
         zero_std = {k: (v[0], 0.0, 30) for k, v in FULL_BASE.items()}
@@ -178,7 +176,20 @@ class TrainTests(unittest.TestCase):
         d = SPEC["defaults"]
         r = train(_synthetic(60), d["weights"], d["bias"], SPEC)
         hold = [s for s in _synthetic(60) if s["id"] in set(r["holdout_ids"])]
-        self.assertLess(r["holdout_logloss"], logloss(hold, d["weights"], d["bias"]))
+        self.assertLess(r["holdout_logloss"], logloss(hold, d["weights"], d["bias"], SPEC))
+
+    def test_lora_frozen_base_and_two_step_backprop(self):
+        from ml.train import lora_sgd_step
+
+        d = SPEC["defaults"]
+        base_snapshot = json.dumps(SPEC["mlp"])
+        x = [0.4] * 14
+        w1, b1 = lora_sgd_step(d["weights"], d["bias"], x, 1, SPEC)
+        w2, _ = lora_sgd_step(w1, b1, x, 1, SPEC)
+        # Base MLP matrices remain untouched; LoRA adapter changes across steps
+        self.assertEqual(base_snapshot, json.dumps(SPEC["mlp"]))
+        self.assertNotEqual(w1, d["weights"])
+        self.assertNotEqual(w2[:56], w1[:56])  # A1 adapts once B1 became non-zero on step 1
 
     def test_clip_and_holdout(self):
         from ml.train import train
@@ -319,7 +330,7 @@ class HubSyncTests(unittest.TestCase):
                 self.assertNotIn("MODEL_UPDATE", seen)
                 ws.send_json(self._sync(self._samples(6, start=19)))
                 upd, _ = self._until(ws, "MODEL_UPDATE")
-                self.assertEqual(len(upd["weights"]), 14)
+                self.assertEqual(len(upd["weights"]), len(SPEC["defaults"]["weights"]))
                 self.assertEqual(upd["spec_version"], SPEC["spec_version"])
                 self.assertTrue(upd["version"].startswith("hub-d1-"))
                 self.assertEqual(len(upd["holdout_ids"]), 5)
@@ -339,7 +350,7 @@ class HubSyncTests(unittest.TestCase):
             with client.websocket_connect("/ws/android") as ws:
                 ws.send_json(self._sync([]))
                 self._until(ws, "ML_SAMPLES_ACK")
-            store.save_model(main_mod.db, "d1", "hub-d1-1", "hub", [9.0] * 14, 9.0, 0)
+            store.save_model(main_mod.db, "d1", "hub-d1-1", "hub", [9.0] * len(SPEC["defaults"]["weights"]), 9.0, 0)
             self.assertEqual(store.latest_weights(main_mod.db, "d1", SPEC)[2], "local-1")
 
     def test_bad_current_model_not_stored(self):
@@ -358,8 +369,16 @@ class HubSyncTests(unittest.TestCase):
         import hashlib
         import hmac as hmac_mod
         import time as time_mod
+        import uuid
 
-        body = dict(msg) if sig_ts == "omit" else {**msg, "sig_ts": int(time_mod.time()) if sig_ts is None else sig_ts}
+        if sig_ts == "omit":
+            body = dict(msg)
+        else:
+            body = {
+                **msg,
+                "sig_ts": int(time_mod.time()) if sig_ts is None else sig_ts,
+                "sig_nonce": uuid.uuid4().hex,
+            }
         canonical = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
         sig = hmac_mod.new(self.settings.HMAC_SECRET.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
         return {**body, "hmac_signature": sig}
@@ -420,6 +439,21 @@ class HubSyncTests(unittest.TestCase):
                 ws.send_json(frame)
                 self._until(ws, "HMAC signature replayed")
 
+    def test_same_second_distinct_nonces_accepted(self):
+        import time as time_mod
+
+        self.settings.ENFORCE_HMAC = True
+        fixed_ts = int(time_mod.time())
+        first = self._signed(self._sync([]), sig_ts=fixed_ts)
+        second = self._signed(self._sync([]), sig_ts=fixed_ts)
+        self.assertNotEqual(first["hmac_signature"], second["hmac_signature"])
+        with self._client() as client:
+            with client.websocket_connect("/ws/android") as ws:
+                ws.send_json(first)
+                self._until(ws, "ML_SAMPLES_ACK")
+                ws.send_json(second)
+                self._until(ws, "ML_SAMPLES_ACK")
+
     def test_bad_sig_ts_rejected(self):
         import time as time_mod
 
@@ -464,6 +498,18 @@ class HubSyncTests(unittest.TestCase):
             self.assertEqual(client.delete("/api/my-data").status_code, 200)
             self.assertEqual(store.labelled_samples(main_mod.db, "d1"), [])
             self.assertEqual(store.latest_weights(main_mod.db, "d1", SPEC)[2], "default")
+
+    def test_roberta_lora_onnx_endpoints(self):
+        with self._client() as client:
+            meta = client.get("/api/models/roberta-burnout-lora.meta")
+            self.assertEqual(meta.status_code, 200)
+            info = meta.json()
+            self.assertTrue(info["available"])
+            self.assertEqual(len(info["sha256"]), 64)
+            # LAN access with ENFORCE_HMAC=true requires signed auth headers
+            self.settings.ENFORCE_HMAC = True
+            blocked = client.get("/api/models/roberta-burnout-lora.meta", headers={"X-Forwarded-For": "1.2.3.4"})
+            self.assertEqual(blocked.status_code, 403)
 
 
 if __name__ == "__main__":

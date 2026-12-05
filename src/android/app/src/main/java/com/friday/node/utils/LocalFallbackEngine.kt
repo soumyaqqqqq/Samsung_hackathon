@@ -147,7 +147,7 @@ object LocalFallbackEngine {
     }
 
     fun releaseEngine() {
-        // No native ONNX resources held.
+        com.friday.node.ml.BurnoutLoraEngine.release()
     }
 }
 
