@@ -13,7 +13,7 @@ class HubModelUpdate(
     val trainedUntilTs: Long
 )
 
-enum class AcceptResult { ACCEPTED, REJECTED_SPEC, REJECTED_TOO_FEW, REJECTED_WORSE }
+enum class AcceptResult { ACCEPTED, REJECTED_SPEC, REJECTED_TOO_FEW, REJECTED_WORSE, REJECTED_DUPLICATE }
 
 /** The active on-device model: defaults until the user labels windows or the hub sends a better one. */
 class ModelStore(private val repo: MlRepository, private val spec: ModelSpec) {
@@ -48,6 +48,10 @@ class ModelStore(private val repo: MlRepository, private val spec: ModelSpec) {
     fun considerHubUpdate(update: HubModelUpdate, now: Long): AcceptResult {
         if (update.specVersion != spec.specVersion || update.weights.size != spec.features.size ||
             !update.bias.isFinite() || !update.weights.all { it.isFinite() }) return AcceptResult.REJECTED_SPEC
+        // A replayed update must not re-activate a model the user has since moved past.
+        if (update.version == repo.activeModel()?.version || update.version == repo.previousModel()?.version) {
+            return AcceptResult.REJECTED_DUPLICATE
+        }
         // Only samples the hub did not train on: its holdout plus anything labelled after its training cut-off.
         val eval = (repo.samplesByIds(update.holdoutIds) + repo.labelledSamples().filter { it.ts > update.trainedUntilTs })
             .filter { it.label != null }.distinctBy { it.id }

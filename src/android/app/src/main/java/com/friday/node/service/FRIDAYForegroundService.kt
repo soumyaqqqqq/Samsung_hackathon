@@ -399,8 +399,9 @@ class FRIDAYForegroundService : Service() {
                 }
 
                 try {
-                    val contextObject = builder.buildAndReset()
-                    recordMlSample(builder.lastResult)
+                    // Same lock as buildAndReset, so an overlapping immediate push cannot swap lastResult.
+                    val (contextObject, result) = synchronized(builder) { builder.buildAndReset() to builder.lastResult }
+                    recordMlSample(result)
                     sendBroadcast(Intent("com.friday.node.WINDOW_CLOSED").setPackage(packageName))
                     wsManager.sendEvent(contextObject.toString())
                     wsManager.syncMlSamples()
@@ -432,8 +433,8 @@ class FRIDAYForegroundService : Service() {
         if (!wsManager.isConnected()) return
         serviceScope.launch {
             try {
-                val contextObject = builder.buildAndReset(recordBaseline = false)
-                recordMlSample(builder.lastResult) // the reset above closes this window
+                val (contextObject, result) = synchronized(builder) { builder.buildAndReset(recordBaseline = false) to builder.lastResult }
+                recordMlSample(result) // the reset above closes this window
                 wsManager.sendEvent(contextObject.toString())
                 Log.d(TAG, "Immediate context snapshot pushed to hub.")
             } catch (e: Exception) {

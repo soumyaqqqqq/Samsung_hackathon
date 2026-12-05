@@ -128,7 +128,7 @@ Nothing has run on a physical phone yet, so every Android behaviour is verified 
 ## How to run and verify
 
 1. Hub: `cd src/backend && pip install -r requirements.txt && uvicorn main:app --host 0.0.0.0 --port 8000`.
-2. Tests: `python -m unittest discover -s backend/test` in `src` and `./gradlew :app:testDebugUnitTest` in `src/android` (27 tests). CI runs both on every push.
+2. Tests: `python -m unittest discover -s backend/test` in `src` and `./gradlew :app:testDebugUnitTest` in `src/android`. CI runs both on every push.
 3. App: `./gradlew :app:assembleRelease`, then `adb install -r app/build/outputs/apk/release/app-release.apk`.
 4. Model: accept the Gemma licence on Hugging Face (`litert-community/Gemma3-1B-IT`), `adb push` the int4 `.task` file to `/sdcard/Android/data/com.friday.node/files/`, then restart the app.
 5. Pair: open `http://localhost:8000/pair` on the hub machine, then in the app choose **Scan pairing QR** (or type the PIN and hub IP).

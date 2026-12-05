@@ -41,4 +41,22 @@ class HubMessageSignatureTest {
         val signed = CryptoUtils.signPayload(JSONObject().put("type", "feedback"), null)
         org.junit.Assert.assertTrue(kotlin.math.abs(signed.getLong("sig_ts") - now) <= 5)
     }
+
+    @Test
+    fun acceptsNonAsciiHubSignature() {
+        val msg = """{"type":"MODEL_UPDATE","version":"hub-\u00e9","spec_version":1,"weights":[0.5],"bias":0.0,"holdout_ids":[],"trained_until_ts":1,"hmac_signature":"5510e65d8890381d6433a38b36b288b1ff2747ad8d2bf2ca1a505b4cda5b78cc"}"""
+        org.junit.Assert.assertTrue(CryptoUtils.verifyHubMessage(JSONObject(msg), null))
+    }
+
+    @Test
+    fun signsWithHubClock() {
+        val nowMs = System.currentTimeMillis()
+        try {
+            CryptoUtils.updateHubClock(hubEpochMs = nowMs + 600_000, localEpochMs = nowMs)
+            val signed = CryptoUtils.signPayload(JSONObject().put("type", "feedback"), null)
+            org.junit.Assert.assertTrue(kotlin.math.abs(signed.getLong("sig_ts") - (nowMs / 1000 + 600)) <= 5)
+        } finally {
+            CryptoUtils.updateHubClock(nowMs, nowMs)
+        }
+    }
 }

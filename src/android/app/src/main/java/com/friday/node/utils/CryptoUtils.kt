@@ -183,7 +183,7 @@ object CryptoUtils {
         // sig_ts is inside the signed body so the hub can reject replays older than 300 s.
         val clean = JSONObject(json.toString()).apply {
             remove("hmac_signature")
-            put("sig_ts", System.currentTimeMillis() / 1000L)
+            put("sig_ts", (System.currentTimeMillis() + hubClockOffsetMs) / 1000L)
         }
         val canonical = canonicalJson(clean)
         val sig = hmacSha256Hex(canonical, getHubHmacSecret(context))
@@ -191,11 +191,20 @@ object CryptoUtils {
         return clean
     }
 
+    /** Hub clock minus phone clock, learned from LAPTOP_STATUS.timestamp, so sig_ts passes the hub's window. */
+    @Volatile private var hubClockOffsetMs = 0L
+
+    fun updateHubClock(hubEpochMs: Long, localEpochMs: Long) {
+        hubClockOffsetMs = hubEpochMs - localEpochMs
+    }
+
     /** Verifies a hub→phone message signed over its canonical JSON (hub _sign_outgoing). */
     fun verifyHubMessage(json: JSONObject, context: Context?): Boolean {
         val sig = json.optString("hmac_signature", "")
         if (sig.isEmpty()) return false
-        val body = JSONObject(json.toString()).apply { remove("hmac_signature") }
+        // Copy values, not json.toString(): org.json prints 0.0 as "0", which would no longer match the hub's "0.0".
+        val body = JSONObject()
+        json.keys().forEach { k -> if (k != "hmac_signature") body.put(k, json.get(k)) }
         val expected = hmacSha256Hex(canonicalJson(body), getHubHmacSecret(context))
         return java.security.MessageDigest.isEqual(expected.toByteArray(), sig.toByteArray())
     }

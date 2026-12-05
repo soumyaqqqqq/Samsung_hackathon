@@ -74,7 +74,7 @@ flowchart LR
     DM -- "ws://ip:port" --> WSM
     ENV --> GATE
 
-    WSM == "ws /ws/android<br/>signed ContextObject · ML_SAMPLES_SYNC<br/>⇐ ML_SAMPLES_ACK · STRESS_ASSESSMENT · MODEL_UPDATE" ==> GATE
+    WSM == "ws /ws/android<br/>signed ContextObject · ML_SAMPLES_SYNC<br/>· ML_RESET<br/>⇐ ML_SAMPLES_ACK · MODEL_UPDATE · ML_RESET_ACK" ==> GATE
     VAM == "ws /ws/voice<br/>X-Friday-Signature" ==> GATE
     BG == "ws /ws/laptop<br/>Origin pinned" ==> GATE
     GATE --> MAIN
@@ -110,14 +110,17 @@ sequenceDiagram
     alt hub secret is still the default AND client is on the LAN
         WS-->>APP: {"error":"hub_secret_not_configured"} + close 1008
     else secret configured
-        CRY->>WS: frame + hmac_signature (canonical JSON)
+        WS-->>APP: LAPTOP_STATUS (timestamp = hub clock)
+        Note over APP: clock offset learned; cache flush + ML sync start only now
+        CRY->>WS: every frame: hmac_signature + sig_ts (≤ 300 s old, ≤ 30 s ahead, never reused)
         WS->>WS: verify_hmac (ENFORCE_HMAC=true)
         WS-->>APP: LAPTOP_STATUS, FRIDAY_CARD …
         APP->>WS: ML_SAMPLES_SYNC (labelled windows, ≤ 200)
         WS-->>APP: ML_SAMPLES_ACK (ids stored)
-        WS-->>APP: STRESS_ASSESSMENT (signed; logged, dashboard keeps the live on-device score)
         WS-->>APP: MODEL_UPDATE (signed; ≥ 20 labels, ≥ 5 new)
         Note over APP: accept only if not worse on hub holdout + newer labels
+        APP->>WS: ML_RESET (after "Reset model"; retried until acknowledged)
+        WS-->>APP: ML_RESET_ACK (only after the device's data is deleted)
     end
 ```
 
@@ -200,7 +203,6 @@ sequenceDiagram
 ```mermaid
 flowchart LR
     S1["Android StressModel<br/>on-device, always available"] --> BANDS
-    S2["Hub STRESS_ASSESSMENT<br/>same model, informational"] --> BANDS
     S3["Hub BurnoutAgent<br/>separate burnout scale"] -.-> BUR["burnout ≥ 80"]
     BANDS{"score"} -->|"≥ 75"| CRIT["Critical Overload<br/>Android alert"]
     BANDS -->|"≥ 65"| SHIELD["Focus Shield<br/>extension desaturate · High Load"]

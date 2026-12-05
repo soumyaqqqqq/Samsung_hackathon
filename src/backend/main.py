@@ -39,7 +39,7 @@ if backend_dir not in sys.path:
     sys.path.insert(0, backend_dir)
 
 import state as shared_state
-from ml import features as ml_features, store as ml_store, train as ml_train
+from ml import store as ml_store, train as ml_train
 from ml.spec import load_spec
 from config import as_float, as_int, settings
 from crisis import HELPLINE_MESSAGE, detect_crisis
@@ -556,9 +556,29 @@ def verify_hmac(payload_bytes: bytes, signature: str) -> bool:
     return hmac.compare_digest(expected, signature)
 
 
+SIG_MAX_AGE_S = 300
+SIG_MAX_FUTURE_S = 30  # the phone corrects its clock from LAPTOP_STATUS.timestamp, so little skew remains
+_seen_signatures: dict[str, float] = {}
+_seen_lock = threading.Lock()
+
+
+def _remember_signature(sig: str) -> bool:
+    """False if this exact signed frame was already accepted inside the validity window (replay)."""
+    now = time.time()
+    with _seen_lock:
+        for old, seen_at in list(_seen_signatures.items()):
+            if now - seen_at > SIG_MAX_AGE_S + SIG_MAX_FUTURE_S:
+                del _seen_signatures[old]
+        if sig in _seen_signatures:
+            return False
+        _seen_signatures[sig] = now
+        return True
+
+
 def _sign_outgoing(msg: dict) -> dict:
-    """Sign hub→phone ML messages so the phone can reject injected models/scores (same canonical form)."""
-    canonical = json.dumps(msg, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    """Sign hub→phone ML messages so the phone can reject injected models (same canonical form as the phone:
+    raw UTF-8, which is what Kotlin canonicalJson writes)."""
+    canonical = json.dumps(msg, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     sig = hmac.new(settings.HMAC_SECRET.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
     return {**msg, "hmac_signature": sig}
 
@@ -597,29 +617,6 @@ def _maybe_retrain(device_id) -> Optional[dict]:
     version = f"hub-{device_id}-{int(time.time())}"
     ml_store.save_model(db, device_id, version, "hub", r["weights"], r["bias"], max(s["ts"] for s in samples))
     return {"type": "MODEL_UPDATE", "version": version, "spec_version": ML_SPEC["spec_version"], **r}
-
-
-def _hub_assessment(device_id: str, user_state: dict) -> Optional[dict]:
-    """Score the phone's own feature vector with the shared model (the hub has no baselines of its own)."""
-    x, present = user_state.get("ml_features"), user_state.get("ml_present")
-    n = len(ML_SPEC["features"])
-    if not isinstance(x, list) or not isinstance(present, list) or len(x) != n or len(present) != n:
-        return None
-    if not ml_store.finite_numbers(x, n):
-        return None
-    try:
-        x = [float(v) for v in x]
-        present = [bool(v) for v in present]
-        n_min = int(user_state.get("ml_min_samples") or 0)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    weights, bias, version = (
-        ml_store.latest_weights(db, device_id, ML_SPEC) if db
-        else (ML_SPEC["defaults"]["weights"], ML_SPEC["defaults"]["bias"], "default")
-    )
-    r = ml_features.score_from_features(x, present, bool(user_state.get("ml_flow")), 0, n_min, ML_SPEC, weights, bias)
-    return {"type": "STRESS_ASSESSMENT", "score": r["score"], "band": r["band"], "confidence": r["confidence"],
-            "source": "hub", "model_version": version, "ts": int(time.time() * 1000)}
 
 
 def validate_context_object(data: dict) -> tuple[bool, str]:
@@ -1152,8 +1149,12 @@ async def android_ws(websocket: WebSocket):
                     await websocket.send_json({"error": "HMAC verification failed"})
                     continue
                 sig_ts = data.get("sig_ts")
-                if not isinstance(sig_ts, int) or isinstance(sig_ts, bool) or abs(time.time() - sig_ts) > 300:
+                age = time.time() - sig_ts if isinstance(sig_ts, int) and not isinstance(sig_ts, bool) else None
+                if age is None or age > SIG_MAX_AGE_S or age < -SIG_MAX_FUTURE_S:
                     await websocket.send_json({"error": "HMAC signature expired"})
+                    continue
+                if not _remember_signature(sig):
+                    await websocket.send_json({"error": "HMAC signature replayed"})
                     continue
                 if not ws_authenticated:
                     ws_authenticated = True
@@ -1314,8 +1315,11 @@ async def android_ws(websocket: WebSocket):
 
             if msg_type == "ML_RESET":
                 reset_device = data.get("device_id")
-                if isinstance(reset_device, str) and reset_device and db:
-                    await asyncio.to_thread(ml_store.delete_device, db, reset_device)
+                # ACK only after a real delete; otherwise the phone keeps its reset pending and retries.
+                if not (isinstance(reset_device, str) and reset_device and db):
+                    await websocket.send_json({"error": "ml_reset_failed"})
+                    continue
+                await asyncio.to_thread(ml_store.delete_device, db, reset_device)
                 await websocket.send_json({"type": "ML_RESET_ACK"})
                 continue
 
@@ -1335,10 +1339,6 @@ async def android_ws(websocket: WebSocket):
                 await asyncio.to_thread(
                     db.save_context_snapshot, session_id, json.dumps(data), time.time()
                 )
-
-            assessment = await asyncio.to_thread(_hub_assessment, device_id, data.get("user_state") or {})
-            if assessment:
-                await websocket.send_json(_sign_outgoing(assessment))
 
             sensor = data.get("sensor_data") or {}
             focused_app = sensor.get("focused_app")
