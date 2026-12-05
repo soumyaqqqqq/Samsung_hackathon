@@ -1,12 +1,13 @@
 package com.friday.node.ml
 
-import org.json.JSONArray
-import org.json.JSONObject
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Test
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 
-/** Kotlin must reproduce the Python reference model case-for-case (src/shared/ml_parity_cases.json). */
+/** Kotlin must reproduce the Python reference model case-for-case (MLP + LoRA + RoBERTa BPE). */
 class ParityTest {
 
     @Test
@@ -31,6 +32,41 @@ class ParityTest {
                 assertEquals("$where feature $k", f.getDouble(k), got.features.values[k], 1e-6)
                 assertEquals("$where present $k", pr.getBoolean(k), got.features.present[k])
             }
+        }
+    }
+
+    @Test
+    fun kotlinLoraBackpropMatchesPyTorchOnTwoSteps() {
+        val spec = TestSpec.spec
+        val o = JSONObject(File("../../shared/ml_lora_step_parity.json").readText())
+        val fArr = o.getJSONArray("features")
+        val x = DoubleArray(fArr.length()) { fArr.getDouble(it) }
+
+        val (w1, b1) = OnlineTrainer.step(spec.defaultWeights, spec.defaultBias, x, 1, spec)
+        val exp1 = o.getJSONArray("after_step1_weights")
+        for (i in w1.indices) assertEquals("step1 w[$i]", exp1.getDouble(i), w1[i], 1e-6)
+        assertEquals(o.getDouble("after_step1_bias"), b1, 1e-6)
+
+        val (w2, b2) = OnlineTrainer.step(w1, b1, x, 1, spec)
+        val exp2 = o.getJSONArray("after_step2_weights")
+        for (i in w2.indices) assertEquals("step2 w[$i]", exp2.getDouble(i), w2[i], 1e-6)
+        assertEquals(o.getDouble("after_step2_bias"), b2, 1e-6)
+    }
+
+    @Test
+    fun kotlinRobertaTokenizerMatchesHuggingFace() {
+        val assetDir = File("src/main/assets/roberta_tokenizer")
+        val tokenizer = RobertaTokenizer.fromStreams(
+            File(assetDir, "vocab.json").inputStream(),
+            File(assetDir, "merges.txt").inputStream()
+        )
+        val cases = JSONArray(File("../../shared/roberta_tokenizer_cases.json").readText())
+        for (i in 0 until cases.length()) {
+            val c = cases.getJSONObject(i)
+            val arr = c.getJSONArray("input_ids")
+            val expected = IntArray(arr.length()) { arr.getInt(it) }
+            val actual = tokenizer.encode(c.getString("text")).unpaddedIds
+            assertArrayEquals("tokenizer case $i: ${c.getString("text")}", expected, actual)
         }
     }
 }

@@ -31,7 +31,7 @@ from fastapi import (
     WebSocketDisconnect,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 backend_dir = str(Path(__file__).resolve().parent)
@@ -209,16 +209,31 @@ recent_apps_history = conn_mgr.recent_apps_history
 recent_tabs_history = conn_mgr.recent_tabs_history
 
 
-async def broadcast_laptop_status():
-    status_payload = {
+def _recent_tabs_snapshot(limit: Optional[int] = None) -> list[dict]:
+    with _recent_lock:
+        items = recent_tabs_history if limit is None else recent_tabs_history[:limit]
+        return [
+            {"title": tab["title"], "url": tab["url"], "link": tab["link"]}
+            for tab in items
+        ]
+
+
+def _recent_apps_snapshot() -> list[dict]:
+    with _recent_lock:
+        return [dict(app) for app in recent_apps_history]
+
+
+def _laptop_status_payload(include_tabs: bool = True) -> dict:
+    return {
         "type": "LAPTOP_STATUS",
         "laptop_active": len(laptop_connections) > 0,
-        "recent_tabs": [
-            {"title": tab["title"], "url": tab["url"], "link": tab["link"]}
-            for tab in recent_tabs_history[:3]
-        ],
+        "recent_tabs": _recent_tabs_snapshot(limit=3) if include_tabs else [],
         "timestamp": int(time.time() * 1000),
     }
+
+
+async def broadcast_laptop_status():
+    status_payload = _laptop_status_payload()
     for _, android_ws in list(android_connections.items()):
         try:
             await android_ws.send_json(status_payload)
@@ -475,6 +490,8 @@ async def lifespan(app: FastAPI):
         )
     if not settings.ENFORCE_HMAC:
         logger.warning("ENFORCE_HMAC=false: Android frames are accepted without signatures.")
+    with _seen_lock:
+        _seen_signatures.clear()
     db = SQLiteStore(settings.SQLITE_PATH)
     chroma = ChromaStore(settings.CHROMA_PATH)
     orchestrator = Orchestrator(
@@ -594,11 +611,12 @@ def _handle_ml_sync(data: dict) -> dict:
     if data.get("spec_version") != ML_SPEC["spec_version"] or not db:
         return {"type": "ML_SAMPLES_ACK", "ids": []}
     n = len(ML_SPEC["features"])
+    adapter_n = ml_store.adapter_param_count(ML_SPEC)
     good = [s for s in samples if isinstance(s, dict) and ml_store.valid_sample(s, n)]
     ids = ml_store.upsert_samples(db, device_id, good)
     model = data.get("current_model")
     if isinstance(model, dict) and isinstance(model.get("version"), str) and 0 < len(model["version"]) <= 64 \
-            and ml_store.finite_numbers(model.get("weights"), n) and ml_store.finite_numbers([model.get("bias")], 1):
+            and ml_store.finite_numbers(model.get("weights"), adapter_n) and ml_store.finite_numbers([model.get("bias")], 1):
         ml_store.save_model(db, device_id, model["version"], "device", model["weights"], model["bias"])
     return {"type": "ML_SAMPLES_ACK", "ids": ids}
 
@@ -721,6 +739,46 @@ async def delete_my_data(request: FastAPIRequest):
         "deleted_tables": deleted_tables,
         "deleted_memories": deleted_memories,
     }
+
+
+_ONNX_MODEL_DIR = Path(__file__).resolve().parent / "models" / "onnx"
+_ONNX_MODEL_PATH = _ONNX_MODEL_DIR / "friday_burnout_roberta_lora.onnx"
+_ONNX_META_PATH = _ONNX_MODEL_DIR / "friday_burnout_roberta_lora.meta.json"
+
+
+@app.get("/api/models/roberta-burnout-lora.meta", tags=["ml"])
+async def roberta_lora_model_meta(request: FastAPIRequest):
+    """Return metadata and SHA-256 checksum for the quantized RoBERTa-Burnout-LoRA ONNX bundle."""
+    if settings.ENFORCE_HMAC and not (_is_local_connection(request) or _verify_auth_headers(request)):
+        raise HTTPException(status_code=403, detail="Authentication required")
+    if not _ONNX_MODEL_PATH.is_file():
+        return {"available": False}
+    meta = {}
+    if _ONNX_META_PATH.is_file():
+        try:
+            meta = json.loads(_ONNX_META_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            meta = {}
+    return {
+        "available": True,
+        "version": meta.get("version", "roberta-burnout-lora-int8-v1"),
+        "sha256": meta.get("sha256"),
+        "size_bytes": _ONNX_MODEL_PATH.stat().st_size,
+    }
+
+
+@app.get("/api/models/roberta-burnout-lora.onnx", tags=["ml"])
+async def roberta_lora_model_download(request: FastAPIRequest):
+    """Stream the quantized RoBERTa-Burnout-LoRA INT8 ONNX model to authenticated Android clients."""
+    if settings.ENFORCE_HMAC and not (_is_local_connection(request) or _verify_auth_headers(request)):
+        raise HTTPException(status_code=403, detail="Authentication required")
+    if not _ONNX_MODEL_PATH.is_file():
+        raise HTTPException(status_code=404, detail="RoBERTa LoRA ONNX model not exported on hub")
+    return FileResponse(
+        path=str(_ONNX_MODEL_PATH),
+        media_type="application/octet-stream",
+        filename=_ONNX_MODEL_PATH.name,
+    )
 
 
 @app.post("/api/onboarding/complete", tags=["onboarding"])
@@ -960,7 +1018,7 @@ async def get_telemetry(
             }
 
         recent_apps = []
-        for recent_app in recent_apps_history:
+        for recent_app in _recent_apps_snapshot():
             elapsed = int(time.time() - recent_app["timestamp"])
             if elapsed < 60:
                 time_str = "Just now"
@@ -977,10 +1035,7 @@ async def get_telemetry(
                 }
             )
 
-        recent_tabs = [
-            {"title": tab["title"], "url": tab["url"], "link": tab["link"]}
-            for tab in recent_tabs_history
-        ]
+        recent_tabs = _recent_tabs_snapshot()
 
         return {
             "stressScore": int(user_state["stress_score"])
@@ -1091,21 +1146,7 @@ async def android_ws(websocket: WebSocket):
     logger.info("Android WebSocket connected (preauth=%s)", ws_authenticated)
 
     try:
-        await websocket.send_json(
-            {
-                "type": "LAPTOP_STATUS",
-                "laptop_active": len(laptop_connections) > 0,
-                "recent_tabs": (
-                    [
-                        {"title": tab["title"], "url": tab["url"], "link": tab["link"]}
-                        for tab in recent_tabs_history[:3]
-                    ]
-                    if ws_authenticated
-                    else []
-                ),
-                "timestamp": int(time.time() * 1000),
-            }
-        )
+        await websocket.send_json(_laptop_status_payload(include_tabs=ws_authenticated))
     except Exception:
         pass
 
@@ -1159,20 +1200,11 @@ async def android_ws(websocket: WebSocket):
                 if not ws_authenticated:
                     ws_authenticated = True
                     try:
-                        await websocket.send_json(
-                            {
-                                "type": "LAPTOP_STATUS",
-                                "laptop_active": len(laptop_connections) > 0,
-                                "recent_tabs": [
-                                    {"title": tab["title"], "url": tab["url"], "link": tab["link"]}
-                                    for tab in recent_tabs_history[:3]
-                                ],
-                                "timestamp": int(time.time() * 1000),
-                            }
-                        )
+                        await websocket.send_json(_laptop_status_payload())
                     except Exception:
                         pass
             data.pop("sig_ts", None)
+            data.pop("sig_nonce", None)
 
             msg_type = data.get("type", "")
             if msg_type == "feedback":
@@ -1278,7 +1310,7 @@ async def android_ws(websocket: WebSocket):
                 if msg_type == "app_switch":
                     package_name = data.get("package_name") or data.get("package_id")
                     if package_name:
-                        update_recent_apps(package_name)
+                        await asyncio.to_thread(update_recent_apps, package_name)
                 continue
 
             if msg_type == "AMBIENT_CONTEXT_UPDATE":
@@ -1287,7 +1319,7 @@ async def android_ws(websocket: WebSocket):
                     continue
                 active_app = payload.get("active_app", "")
                 if active_app:
-                    update_recent_apps(active_app)
+                    await asyncio.to_thread(update_recent_apps, active_app)
                 if db and device_id:
                     ambient_snapshot = {
                         "metadata": {
@@ -1299,8 +1331,11 @@ async def android_ws(websocket: WebSocket):
                         "sensor_data": {"focused_app": active_app},
                         "user_state": {"stress_score": 0},
                     }
-                    db.save_context_snapshot(
-                        device_id, json.dumps(ambient_snapshot), time.time()
+                    await asyncio.to_thread(
+                        db.save_context_snapshot,
+                        device_id,
+                        json.dumps(ambient_snapshot),
+                        time.time(),
                     )
                 continue
 

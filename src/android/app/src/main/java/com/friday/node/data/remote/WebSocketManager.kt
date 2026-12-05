@@ -202,6 +202,11 @@ class WebSocketManager private constructor() {
                     flushedThisConnection = true
                     flushLocalCache()
                     syncMlSamples()
+                    getServerHttpUrl()?.let { baseHttp ->
+                        wsScope.launch {
+                            com.friday.node.ml.BurnoutLoraEngine.syncFromHubIfNeeded(ctx, baseHttp)
+                        }
+                    }
                 }
             }
 

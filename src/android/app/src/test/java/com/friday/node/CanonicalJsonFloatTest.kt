@@ -38,8 +38,12 @@ class HubMessageSignatureTest {
     @Test
     fun signPayloadAddsFreshTimestamp() {
         val now = System.currentTimeMillis() / 1000
-        val signed = CryptoUtils.signPayload(JSONObject().put("type", "feedback"), null)
-        org.junit.Assert.assertTrue(kotlin.math.abs(signed.getLong("sig_ts") - now) <= 5)
+        val signed1 = CryptoUtils.signPayload(JSONObject().put("type", "feedback"), null)
+        val signed2 = CryptoUtils.signPayload(JSONObject().put("type", "feedback"), null)
+        org.junit.Assert.assertTrue(kotlin.math.abs(signed1.getLong("sig_ts") - now) <= 5)
+        org.junit.Assert.assertTrue(signed1.getString("sig_nonce").isNotEmpty())
+        org.junit.Assert.assertNotEquals(signed1.getString("sig_nonce"), signed2.getString("sig_nonce"))
+        org.junit.Assert.assertNotEquals(signed1.getString("hmac_signature"), signed2.getString("hmac_signature"))
     }
 
     @Test
@@ -55,6 +59,8 @@ class HubMessageSignatureTest {
             CryptoUtils.updateHubClock(hubEpochMs = nowMs + 600_000, localEpochMs = nowMs)
             val signed = CryptoUtils.signPayload(JSONObject().put("type", "feedback"), null)
             org.junit.Assert.assertTrue(kotlin.math.abs(signed.getLong("sig_ts") - (nowMs / 1000 + 600)) <= 5)
+            val (headerTs, _) = CryptoUtils.signAuthHeaders(null)
+            org.junit.Assert.assertTrue(kotlin.math.abs(headerTs.toLong() - (nowMs / 1000 + 600)) <= 5)
         } finally {
             CryptoUtils.updateHubClock(nowMs, nowMs)
         }

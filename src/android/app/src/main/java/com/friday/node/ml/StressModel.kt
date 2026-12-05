@@ -5,6 +5,7 @@ import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.floor
 import kotlin.math.sin
+import kotlin.math.tanh
 
 /** On-device stress model. Mirrors src/backend/ml/features.py exactly (ParityTest enforces it). */
 object StressModel {
@@ -57,7 +58,70 @@ object StressModel {
         return FeatureVector(DoubleArray(pairs.size) { pairs[it].first }, BooleanArray(pairs.size) { pairs[it].second })
     }
 
-    fun predictP(x: DoubleArray, w: DoubleArray, b: Double): Double {
+    data class MlpForwardResult(
+        val h1: DoubleArray,
+        val h2: DoubleArray,
+        val p: Double
+    )
+
+    fun forwardMlp(x: DoubleArray, adapter: DoubleArray, bias: Double, spec: ModelSpec): MlpForwardResult {
+        val m = spec.mlp ?: throw IllegalStateException("MlpSpec missing")
+        val dIn = m.inputDim
+        val h1Dim = m.hidden1
+        val h2Dim = m.hidden2
+        val r = m.loraRank
+        val scale = m.loraScale
+
+        val offA1 = 0
+        val offB1 = offA1 + r * dIn
+        val offA2 = offB1 + h1Dim * r
+        val offB2 = offA2 + r * h1Dim
+        val offDw3 = offB2 + h2Dim * r
+
+        // Rank-r LoRA projection u1 = A1 @ x
+        val u1 = DoubleArray(r) { k ->
+            var s = 0.0
+            val row = offA1 + k * dIn
+            for (j in 0 until dIn) s += adapter[row + j] * x[j]
+            s
+        }
+        val h1 = DoubleArray(h1Dim) { i ->
+            var sum = m.baseB1[i]
+            val wRow = i * dIn
+            for (j in 0 until dIn) sum += m.baseW1[wRow + j] * x[j]
+            val bRow = offB1 + i * r
+            var lora = 0.0
+            for (k in 0 until r) lora += adapter[bRow + k] * u1[k]
+            tanh(sum + scale * lora)
+        }
+
+        // Rank-r LoRA projection u2 = A2 @ h1
+        val u2 = DoubleArray(r) { k ->
+            var s = 0.0
+            val row = offA2 + k * h1Dim
+            for (j in 0 until h1Dim) s += adapter[row + j] * h1[j]
+            s
+        }
+        val h2 = DoubleArray(h2Dim) { i ->
+            var sum = m.baseB2[i]
+            val wRow = i * h1Dim
+            for (j in 0 until h1Dim) sum += m.baseW2[wRow + j] * h1[j]
+            val bRow = offB2 + i * r
+            var lora = 0.0
+            for (k in 0 until r) lora += adapter[bRow + k] * u2[k]
+            tanh(sum + scale * lora)
+        }
+
+        var z = m.baseB3 + bias
+        for (i in 0 until h2Dim) z += (m.baseW3[i] + adapter[offDw3 + i]) * h2[i]
+        val p = 1.0 / (1.0 + exp(-z.coerceIn(-60.0, 60.0)))
+        return MlpForwardResult(h1, h2, p)
+    }
+
+    fun predictP(x: DoubleArray, w: DoubleArray, b: Double, spec: ModelSpec? = null): Double {
+        if (spec?.mlp != null && w.size == spec.adapterSize) {
+            return forwardMlp(x, w, b, spec).p
+        }
         var zv = b
         for (i in x.indices) zv += w[i] * x[i]
         return 1.0 / (1.0 + exp(-zv.coerceIn(-60.0, 60.0)))
@@ -88,7 +152,7 @@ object StressModel {
     ): Assessment {
         val fv = extract(input, spec)
         val flow = flowFires(input, spec)
-        val p = predictP(fv.values, weights, bias)
+        val p = predictP(fv.values, weights, bias, spec)
         var score = roundHalfUp(100 * p).coerceIn(0, 100)
         if (flow) score = minOf(score * spec.flowMultiplier, spec.flowCap).toInt()
         val status = when {

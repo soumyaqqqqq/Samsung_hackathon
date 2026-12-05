@@ -21,7 +21,7 @@ class ModelStore(private val repo: MlRepository, private val spec: ModelSpec) {
     @Volatile private var cached: Pair<DoubleArray, Double>? = null
 
     fun activeWeights(): Pair<DoubleArray, Double> = cached ?: synchronized(this) {
-        cached ?: (repo.activeModel()?.takeIf { it.specVersion == spec.specVersion && it.weights.size == spec.features.size }
+        cached ?: (repo.activeModel()?.takeIf { it.specVersion == spec.specVersion && it.weights.size == spec.adapterSize }
             ?.let { it.weights to it.bias } ?: (spec.defaultWeights to spec.defaultBias)).also { cached = it }
     }
 
@@ -39,14 +39,14 @@ class ModelStore(private val repo: MlRepository, private val spec: ModelSpec) {
     fun logloss(w: DoubleArray, b: Double, samples: List<MlSample>): Double {
         if (samples.isEmpty()) return 0.0
         return samples.sumOf { s ->
-            val p = StressModel.predictP(s.features, w, b).coerceIn(1e-7, 1 - 1e-7)
+            val p = StressModel.predictP(s.features, w, b, spec).coerceIn(1e-7, 1 - 1e-7)
             if (s.label == 1) -ln(p) else -ln(1 - p)
         } / samples.size
     }
 
     @Synchronized
     fun considerHubUpdate(update: HubModelUpdate, now: Long): AcceptResult {
-        if (update.specVersion != spec.specVersion || update.weights.size != spec.features.size ||
+        if (update.specVersion != spec.specVersion || update.weights.size != spec.adapterSize ||
             !update.bias.isFinite() || !update.weights.all { it.isFinite() }) return AcceptResult.REJECTED_SPEC
         // A replayed update must not re-activate a model the user has since moved past.
         if (update.version == repo.activeModel()?.version || update.version == repo.previousModel()?.version) {

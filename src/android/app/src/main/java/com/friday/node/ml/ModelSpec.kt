@@ -3,6 +3,24 @@ package com.friday.node.ml
 import org.json.JSONArray
 import org.json.JSONObject
 
+/** Frozen pre-trained base MLP parameters plus rank-r LoRA hyperparameters. */
+data class MlpSpec(
+    val inputDim: Int,
+    val hidden1: Int,
+    val hidden2: Int,
+    val loraRank: Int,
+    val loraAlpha: Double,
+    val baseW1: DoubleArray,
+    val baseB1: DoubleArray,
+    val baseW2: DoubleArray,
+    val baseB2: DoubleArray,
+    val baseW3: DoubleArray,
+    val baseB3: Double
+) {
+    val loraScale: Double get() = loraAlpha / loraRank
+    val adapterSize: Int get() = (loraRank * inputDim + hidden1 * loraRank) + (loraRank * hidden1 + hidden2 * loraRank) + hidden2
+}
+
 /** Parsed src/shared/friday_model_spec.json — the single source of truth shared with the Python hub. */
 data class ModelSpec(
     val specVersion: Int,
@@ -28,8 +46,11 @@ data class ModelSpec(
     val minAcceptSamples: Int,
     val labelIntervalMin: Int,
     val defaultWeights: DoubleArray,
-    val defaultBias: Double
+    val defaultBias: Double,
+    val mlp: MlpSpec? = null
 ) {
+    val adapterSize: Int get() = mlp?.adapterSize ?: features.size
+
     companion object {
         const val ASSET = "friday_model_spec.json"
 
@@ -51,7 +72,25 @@ data class ModelSpec(
             val tr = o.getJSONObject("training")
             val defaults = o.getJSONObject("defaults")
             fun strings(a: JSONArray) = List(a.length()) { a.getString(it) }
+            fun doubles(a: JSONArray) = DoubleArray(a.length()) { a.getDouble(it) }
             val w = defaults.getJSONArray("weights")
+            val mlpObj = o.optJSONObject("mlp")
+            val mlp = mlpObj?.let { m ->
+                val hd = m.getJSONArray("hidden_dims")
+                MlpSpec(
+                    inputDim = m.getInt("input_dim"),
+                    hidden1 = hd.getInt(0),
+                    hidden2 = hd.getInt(1),
+                    loraRank = m.getInt("lora_rank"),
+                    loraAlpha = m.getDouble("lora_alpha"),
+                    baseW1 = doubles(m.getJSONArray("base_w1")),
+                    baseB1 = doubles(m.getJSONArray("base_b1")),
+                    baseW2 = doubles(m.getJSONArray("base_w2")),
+                    baseB2 = doubles(m.getJSONArray("base_b2")),
+                    baseW3 = doubles(m.getJSONArray("base_w3")),
+                    baseB3 = m.getDouble("base_b3")
+                )
+            }
             return ModelSpec(
                 specVersion = o.getInt("spec_version"),
                 features = strings(o.getJSONArray("features")),
@@ -75,8 +114,9 @@ data class ModelSpec(
                 clip = tr.getDouble("clip"),
                 minAcceptSamples = tr.getInt("min_accept_samples"),
                 labelIntervalMin = tr.getInt("label_interval_min"),
-                defaultWeights = DoubleArray(w.length()) { w.getDouble(it) },
-                defaultBias = defaults.getDouble("bias")
+                defaultWeights = doubles(w),
+                defaultBias = defaults.getDouble("bias"),
+                mlp = mlp
             )
         }
     }

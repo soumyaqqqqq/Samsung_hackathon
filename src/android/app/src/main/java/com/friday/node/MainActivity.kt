@@ -95,6 +95,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import androidx.compose.ui.res.stringResource
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import org.json.JSONObject
@@ -126,6 +127,8 @@ class MainActivity : ComponentActivity() {
     private var connectionStatus = mutableStateOf("Searching for Hub...")
     private var isConnected = mutableStateOf(false)
     private var stressScore = mutableStateOf(0)
+    private var burnoutScore = mutableStateOf<Int?>(null)
+    private var burnoutModelSource = mutableStateOf("MLP-LoRA")
     private var appSwitchesCount = mutableStateOf(0)
     private var averageTypingCadenceMs = mutableStateOf(0L)
     private var notificationsCount = mutableStateOf(0)
@@ -236,6 +239,10 @@ class MainActivity : ComponentActivity() {
                     lastNotification.value = "$title: $content ($pkg)"
                     notificationsCount.value += 1
                     recalculateLocalStress()
+                    evaluateBurnoutWithRobertaLora(
+                        appName = getAppNameFromPackage(pkg),
+                        text = "$title. $content".trim()
+                    )
                     timelineEvents.add(0, TimelineEvent("Alert Muted", "$title ($pkg)", timeStr, "notification"))
                     if (timelineEvents.size > 50) timelineEvents.removeAt(timelineEvents.lastIndex)
                     attentionTasks.add(JSONObject().apply {
@@ -509,6 +516,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        com.friday.node.ml.BurnoutLoraEngine.release()
         try { voiceAssistantManager.cancel() } catch (_: Exception) {}
         try { unregisterReceiver(telemetryReceiver) } catch (e: Exception) { Log.e(TAG, "Unregister failed: ${e.message}") }
     }
@@ -649,6 +657,27 @@ class MainActivity : ComponentActivity() {
                 if (result.stressScore >= StressBands.FOCUS_SHIELD) {
                     stressSpikeTime.value = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date())
                 }
+            }
+        }
+    }
+
+    private fun evaluateBurnoutWithRobertaLora(appName: String, text: String) {
+        val sessionMins = ((System.currentTimeMillis() - sessionStartTimeMs) / 60_000L).toInt().coerceAtLeast(1)
+        val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        val prompt = com.friday.node.ml.BurnoutLoraEngine.formatTelemetryPrompt(
+            appName = appName,
+            hour = hour,
+            sessionMinutes = sessionMins,
+            notificationsCount = notificationsCount.value,
+            typingCadenceMs = averageTypingCadenceMs.value,
+            text = text
+        )
+        lifecycleScope.launch(Dispatchers.Default) {
+            val prediction = com.friday.node.ml.BurnoutLoraEngine.predictBurnout(this@MainActivity, prompt)
+                ?: return@launch
+            withContext(Dispatchers.Main) {
+                burnoutScore.value = prediction.scorePct
+                burnoutModelSource.value = prediction.source
             }
         }
     }
@@ -805,6 +834,8 @@ class MainActivity : ComponentActivity() {
                     1 -> MindTab(
                         scrollState = mindScrollState,
                         stress = stressScore.value,
+                        burnoutScoreOverride = burnoutScore.value,
+                        burnoutModelSource = burnoutModelSource.value,
                         appSwitches = appSwitchesCount.value,
                         typingCadenceMs = averageTypingCadenceMs.value,
                         notificationsCount = notificationsCount.value,
