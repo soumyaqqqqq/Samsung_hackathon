@@ -1,0 +1,86 @@
+{
+  "spec_version": 1,
+  "features": [
+    "z_app_switches",
+    "z_notifications",
+    "z_typing_cadence",
+    "raw_switches",
+    "raw_notifs",
+    "typing_fast",
+    "typing_slow",
+    "screen_on_norm",
+    "screen_long",
+    "hour_sin",
+    "hour_cos",
+    "cat_work",
+    "cat_social",
+    "cat_media"
+  ],
+  "z_clip": 4.0,
+  "baseline_min_samples": 5,
+  "bands": {
+    "elevated": 50,
+    "focus_shield": 65,
+    "critical": 75
+  },
+  "flow": {
+    "multiplier": 0.45,
+    "cap": 40,
+    "max_notifications": 5,
+    "status_min_switches": 3,
+    "work_categories": [
+      "DEVELOPMENT",
+      "PRODUCTIVITY",
+      "RESEARCH_EDUCATION"
+    ],
+    "work_app_substrings": [
+      "github",
+      "termux",
+      "android.studio",
+      "code",
+      "docs",
+      "notion"
+    ]
+  },
+  "categories": {
+    "social": [
+      "COMMUNICATION"
+    ],
+    "media": [
+      "MEDIA_STREAMING"
+    ]
+  },
+  "confidence": {
+    "full_data_samples": 30,
+    "learning_below_samples": 5
+  },
+  "training": {
+    "lr": 0.05,
+    "l2": 0.01,
+    "clip": 3.0,
+    "min_labels": 20,
+    "min_new_labels": 5,
+    "holdout_fraction": 0.2,
+    "min_accept_samples": 5,
+    "label_interval_min": 15
+  },
+  "defaults": {
+    "weights": [
+      0.081,
+      0.0949,
+      0.0198,
+      1.0537,
+      0.7415,
+      0.4627,
+      0.2716,
+      -0.0,
+      0.357,
+      -0.0,
+      0.0,
+      0.0647,
+      -0.0,
+      0.0
+    ],
+    "bias": -1.1432
+  }
+}

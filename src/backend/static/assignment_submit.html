@@ -402,15 +402,28 @@
             attachedFiles.forEach((file, idx) => {
                 const item = document.createElement('div');
                 item.className = 'file-item';
-                item.innerHTML = `
-                    <div class="file-item-name">
-                        <span>${file.name}</span>
-                    </div>
-                    <div style="display:flex;align-items:center;">
-                        <span class="file-item-size">${formatSize(file.size)}</span>
-                        <button class="file-item-remove" data-idx="${idx}" aria-label="Remove file">&times;</button>
-                    </div>
-                `;
+                const nameWrap = document.createElement('div');
+                nameWrap.className = 'file-item-name';
+                const nameSpan = document.createElement('span');
+                nameSpan.textContent = file.name;
+                nameWrap.appendChild(nameSpan);
+
+                const metaWrap = document.createElement('div');
+                metaWrap.style.display = 'flex';
+                metaWrap.style.alignItems = 'center';
+                const sizeSpan = document.createElement('span');
+                sizeSpan.className = 'file-item-size';
+                sizeSpan.textContent = formatSize(file.size);
+                const removeBtn = document.createElement('button');
+                removeBtn.className = 'file-item-remove';
+                removeBtn.dataset.idx = String(idx);
+                removeBtn.setAttribute('aria-label', 'Remove file');
+                removeBtn.textContent = '×';
+                metaWrap.appendChild(sizeSpan);
+                metaWrap.appendChild(removeBtn);
+
+                item.appendChild(nameWrap);
+                item.appendChild(metaWrap);
                 fileList.appendChild(item);
             });
             fileList.querySelectorAll('.file-item-remove').forEach(btn => {

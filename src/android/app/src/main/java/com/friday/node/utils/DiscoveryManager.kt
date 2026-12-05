@@ -9,6 +9,8 @@ import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -19,11 +21,14 @@ class DiscoveryManager(
     private val TAG = "FRIDAY_Discovery"
     private val nsdManager = context.getSystemService(Context.NSD_SERVICE) as NsdManager
     private val SERVICE_TYPE = "_friday-hub._tcp"
+    @Volatile
     private var isDiscovering = false
-
-    private val REMOTE_FALLBACK_URL = System.getenv("FRIDAY_NGROK_URL") ?: "ws://localhost:8000/ws/android"
+    @Volatile
+    private var isResolving = false
+    private var resolvedServiceName: String? = null
 
     companion object {
+        @Volatile
         private var resolvedHubIp: String? = null
 
         fun getResolvedHubIp(): String? = resolvedHubIp
@@ -32,87 +37,125 @@ class DiscoveryManager(
     private val discoveryListener = object : NsdManager.DiscoveryListener {
         override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
             Log.e("FRIDAY_NSD", "Discovery start failed: Error code $errorCode")
-            synchronized(this@DiscoveryManager) {
-                isDiscovering = false
-            }
-            try {
-                nsdManager.stopServiceDiscovery(this)
-            } catch (e: Exception) {}
+            synchronized(this@DiscoveryManager) { isDiscovering = false }
+            try { nsdManager.stopServiceDiscovery(this) } catch (_: Exception) {}
         }
 
         override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
             Log.e("FRIDAY_NSD", "Discovery stop failed: Error code $errorCode")
-            synchronized(this@DiscoveryManager) {
-                isDiscovering = false
-            }
-            try {
-                nsdManager.stopServiceDiscovery(this)
-            } catch (e: Exception) {}
+            synchronized(this@DiscoveryManager) { isDiscovering = false }
         }
 
         override fun onDiscoveryStarted(regType: String) {
             Log.d("FRIDAY_NSD", "Service discovery started")
-            synchronized(this@DiscoveryManager) {
-                isDiscovering = true
-            }
+            synchronized(this@DiscoveryManager) { isDiscovering = true }
         }
 
         override fun onDiscoveryStopped(serviceType: String) {
             Log.d("FRIDAY_NSD", "Discovery stopped: $serviceType")
-            synchronized(this@DiscoveryManager) {
-                isDiscovering = false
-            }
+            synchronized(this@DiscoveryManager) { isDiscovering = false }
         }
 
         override fun onServiceFound(serviceInfo: NsdServiceInfo) {
-            Log.d("FRIDAY_NSD", "Service found: ${serviceInfo.serviceName}, type: ${serviceInfo.serviceType}")
-            if (serviceInfo.serviceType.contains("_friday-hub")) {
+            if (!serviceInfo.serviceType.contains("_friday-hub")) return
+            synchronized(this@DiscoveryManager) {
+                if (isResolving) return
+                isResolving = true
+                resolveTimeoutJob?.cancel()
+                resolveTimeoutJob = scope.launch {
+                    delay(10_000L)
+                    synchronized(this@DiscoveryManager) {
+                        if (isResolving) {
+                            Log.w("FRIDAY_NSD", "Resolve timed out; resetting resolver lock.")
+                            isResolving = false
+                        }
+                    }
+                }
+            }
+            try {
                 nsdManager.resolveService(serviceInfo, object : NsdManager.ResolveListener {
-                    override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                    override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {
+                        resolveTimeoutJob?.cancel()
+                        synchronized(this@DiscoveryManager) { isResolving = false }
                         Log.e("FRIDAY_NSD", "Resolve failed: Error code $errorCode")
                     }
 
                     override fun onServiceResolved(resolvedServiceInfo: NsdServiceInfo) {
-                        Log.d("FRIDAY_NSD", "Resolve Succeeded. IP: ${resolvedServiceInfo.host.hostAddress}")
-                        val ip = resolvedServiceInfo.host.hostAddress ?: return
+                        resolveTimeoutJob?.cancel()
+                        synchronized(this@DiscoveryManager) { isResolving = false }
+                        val ip = resolvedServiceInfo.host?.hostAddress ?: return
                         val port = resolvedServiceInfo.port
                         resolvedHubIp = ip
+                        resolvedServiceName = resolvedServiceInfo.serviceName
+                        Log.d("FRIDAY_NSD", "Resolve succeeded: $ip:$port")
                         onHubAddressFound("ws://$ip:$port/ws/android")
                     }
                 })
+            } catch (e: Exception) {
+                resolveTimeoutJob?.cancel()
+                synchronized(this@DiscoveryManager) { isResolving = false }
+                Log.e("FRIDAY_NSD", "resolveService failed: ${e.message}")
             }
         }
 
         override fun onServiceLost(serviceInfo: NsdServiceInfo) {
-            Log.e("FRIDAY_NSD", "Service lost: ${serviceInfo.serviceName}")
-            if (serviceInfo.host?.hostAddress == resolvedHubIp) {
+            Log.w("FRIDAY_NSD", "Service lost: ${serviceInfo.serviceName}")
+            if (serviceInfo.serviceName == resolvedServiceName) {
                 resolvedHubIp = null
+                resolvedServiceName = null
             }
         }
     }
 
-    private var discoveryTimeoutJob: kotlinx.coroutines.Job? = null
-    private val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Default)
+    private var discoveryTimeoutJob: Job? = null
+    private var resolveTimeoutJob: Job? = null
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    private fun getConfiguredRemoteRelayUrl(): String? {
+        val prefs = context.getSharedPreferences("friday_settings", Context.MODE_PRIVATE)
+        val raw = prefs.getString("remote_relay_url", null)?.trim() ?: return null
+        if (raw.isBlank()) return null
+        val wsUrl = when {
+            raw.startsWith("wss://", ignoreCase = true) -> raw
+            raw.startsWith("https://", ignoreCase = true) -> "wss://" + raw.substring(8)
+            else -> return null
+        }
+        return if (wsUrl.contains("/ws/android")) wsUrl else wsUrl.trimEnd('/') + "/ws/android"
+    }
+
+    fun destroy() {
+        stopSearching()
+        resolveTimeoutJob?.cancel()
+        scope.cancel()
+    }
 
     fun startSearching() {
-        if (isUsingCellularOrRemote()) {
-            Log.i(TAG, "Cross-Network routing detected. Routing traffic through public edge relay.")
-            onHubAddressFound(REMOTE_FALLBACK_URL)
+        if (!hasNetwork()) {
+            Log.i(TAG, "No active network; skipping hub discovery.")
+            return
+        }
+        if (isUsingCellularOnly()) {
+            val remote = getConfiguredRemoteRelayUrl()
+            if (remote != null) {
+                Log.i(TAG, "Cellular-only network detected. Using configured secure remote relay.")
+                onHubAddressFound(remote)
+            } else {
+                Log.i(TAG, "Cellular-only network detected and no remote URL configured; staying offline.")
+            }
             return
         }
 
-        Log.i(TAG, "Local Wi-Fi detected. Initializing standard mDNS local autodetection.")
+        Log.i(TAG, "Local Wi-Fi detected. Initializing mDNS local autodetection.")
         synchronized(this) {
             if (!isDiscovering) {
                 isDiscovering = true
                 try {
                     nsdManager.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, discoveryListener)
-                    // Auto-stop after 30 seconds to prevent battery drain from indefinite multicast scanning
                     discoveryTimeoutJob?.cancel()
                     discoveryTimeoutJob = scope.launch {
-                        kotlinx.coroutines.delay(30_000L)
+                        delay(30_000L)
                         if (isDiscovering) {
-                            Log.i(TAG, "NSD discovery timeout (30s) reached. Stopping scan to preserve battery.")
+                            Log.i(TAG, "NSD discovery timeout (30s) reached. Stopping scan.")
                             stopSearching()
                         }
                     }
@@ -140,10 +183,18 @@ class DiscoveryManager(
         }
     }
 
-    private fun isUsingCellularOrRemote(): Boolean {
+    private fun hasNetwork(): Boolean {
         val connectivityManager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        val activeNetwork = connectivityManager.activeNetwork ?: return true
-        val capabilities = connectivityManager.getNetworkCapabilities(activeNetwork) ?: return true
-        return capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+        val activeNetwork = connectivityManager.activeNetwork ?: return false
+        return connectivityManager.getNetworkCapabilities(activeNetwork) != null
+    }
+
+    private fun isUsingCellularOnly(): Boolean {
+        val connectivityManager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val activeNetwork = connectivityManager.activeNetwork ?: return false
+        val capabilities = connectivityManager.getNetworkCapabilities(activeNetwork) ?: return false
+        return capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
+            !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+            !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
     }
 }

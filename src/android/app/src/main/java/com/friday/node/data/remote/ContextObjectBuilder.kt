@@ -10,6 +10,8 @@ import android.provider.Settings
 import android.util.Log
 import com.friday.node.utils.BatteryOptimizer
 import com.friday.node.utils.LocalFallbackEngine
+import com.friday.node.ml.StressBands
+import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -26,7 +28,7 @@ import java.util.UUID
  *   "metadata": { "timestamp", "device_id", "session_id", "message_id" },
  *   "user_state": { "stress_score", "emotion_label" },
  *   "sensor_data": { "battery_level", "location", "app_switches",
- *                     "notification_count", "typo_rate", "screen_on_time",
+ *                     "notification_count", "typing_cadence", "screen_on_time",
  *                     "active_media" },
  *   "active_task": { ... } (optional)
  * }
@@ -50,6 +52,26 @@ class ContextObjectBuilder(private val context: Context) {
         private set
     @Volatile var sessionStartTimeMs: Long = System.currentTimeMillis()
         private set
+    @Volatile private var screenOnAccumulatedMs: Long = 0L
+    @Volatile private var lastScreenOnStartMs: Long = System.currentTimeMillis()
+    @Volatile private var isScreenCurrentlyOn: Boolean = true
+
+    @Synchronized
+    fun onScreenStateChanged(screenOn: Boolean) {
+        val now = System.currentTimeMillis()
+        if (screenOn && !isScreenCurrentlyOn) {
+            isScreenCurrentlyOn = true
+            lastScreenOnStartMs = now
+        } else if (!screenOn && isScreenCurrentlyOn) {
+            screenOnAccumulatedMs += (now - lastScreenOnStartMs).coerceAtLeast(0L)
+            isScreenCurrentlyOn = false
+        }
+    }
+
+    private fun getScreenOnTimeSeconds(now: Long): Int {
+        val activeMs = if (isScreenCurrentlyOn) (now - lastScreenOnStartMs).coerceAtLeast(0L) else 0L
+        return ((screenOnAccumulatedMs + activeMs) / 1000L).toInt()
+    }
 
     // Session identifier persists across context snapshots
     val sessionId: String = "android_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
@@ -142,7 +164,12 @@ class ContextObjectBuilder(private val context: Context) {
     }
 
     private fun getAppSwitches(): Int {
-        val usageSwitches = getAppSwitchesFromUsageStats(15_000L)
+        val windowMs = when (BatteryOptimizer.getCurrentMode()) {
+            BatteryOptimizer.RuntimeMode.GHOST -> 120_000L
+            BatteryOptimizer.RuntimeMode.AWARE -> 60_000L
+            BatteryOptimizer.RuntimeMode.ACTIVE -> 30_000L
+        }
+        val usageSwitches = getAppSwitchesFromUsageStats(windowMs)
         return if (usageSwitches > 0) usageSwitches else appSwitchCount
     }
 
@@ -155,8 +182,12 @@ class ContextObjectBuilder(private val context: Context) {
     // Build the full ContextObject JSON
     // ────────────────────────────────────────────────────────────────
 
+    /** Result behind the most recent context object; the service turns it into a training sample. */
+    @Volatile var lastResult: com.friday.node.utils.OfflineEvaluationResult? = null
+        private set
+
     @Synchronized
-    fun buildContextObject(): JSONObject {
+    fun buildContextObject(recordBaseline: Boolean = false): JSONObject {
         val now = System.currentTimeMillis()
         val isoTimestamp = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
             timeZone = TimeZone.getTimeZone("UTC")
@@ -164,45 +195,33 @@ class ContextObjectBuilder(private val context: Context) {
 
         val currentSwitches = getAppSwitches()
         val currentFocusedApp = getFocusedApp()
+        val averageCadenceMs = if (typingEventCount > 0) totalTypingDelayMs / typingEventCount else 0L
+        val screenOnTimeSeconds = getScreenOnTimeSeconds(now)
 
-        // Calculate derived metrics
-        val typoRate = if (typingEventCount > 0) {
-            val avgDelay = totalTypingDelayMs / typingEventCount
-            // Heuristic: very fast (<120ms) or very slow (>600ms) typing indicates stress
-            when {
-                avgDelay < 120 -> 0.08f
-                avgDelay > 600 -> 0.06f
-                else -> 0.02f
-            }
-        } else 0.0f
-
-        val screenOnTimeSeconds = ((now - sessionStartTimeMs) / 1000).toInt()
-
-        // Compute local stress score using personal baseline engine and contextual flow
         val domainCategory = activePage?.optString("category")
         val offlineResult = LocalFallbackEngine.evaluateOfflineContext(
             appSwitchesCount = currentSwitches,
-            averageTypingCadenceMs = if (typingEventCount > 0) totalTypingDelayMs / typingEventCount else 0L,
+            averageTypingCadenceMs = averageCadenceMs,
             notificationsPerMin = notificationCount,
+            screenOnTimeSec = screenOnTimeSeconds,
             focusedApp = currentFocusedApp,
             domainCategory = domainCategory,
-            context = context
+            context = context,
+            recordBaseline = recordBaseline
         )
 
-        // Get battery level
+        lastResult = offlineResult
         val batteryLevel = getBatteryLevel()
 
-        // Emotion label from stress score & status
         val emotionLabel = when {
             offlineResult.cognitiveLoadStatus == "FLOW_STATE" -> "flow"
-            offlineResult.stressScore >= 75 -> "stressed"
-            offlineResult.stressScore >= 50 -> "focused"
+            offlineResult.stressScore >= StressBands.CRITICAL -> "stressed"
+            offlineResult.stressScore >= StressBands.ELEVATED -> "focused"
             offlineResult.stressScore >= 30 -> "calm"
             else -> "relaxed"
         }
 
         val contextObject = JSONObject().apply {
-            // metadata
             put("metadata", JSONObject().apply {
                 put("timestamp", isoTimestamp)
                 put("device_id", deviceId)
@@ -210,20 +229,28 @@ class ContextObjectBuilder(private val context: Context) {
                 put("message_id", "msg_${now}_${UUID.randomUUID().toString().take(6)}")
             })
 
-            // user_state
             put("user_state", JSONObject().apply {
                 put("stress_score", offlineResult.stressScore)
                 put("cognitive_load_status", offlineResult.cognitiveLoadStatus)
+                put("confidence", offlineResult.confidence)
+                put("stress_band", offlineResult.band)
+                put("score_source", "device")
+                offlineResult.assessment?.let { a ->
+                    // The hub scores these same features with the same model (it has no baselines of its own).
+                    put("ml_features", JSONArray(a.features.values.toList()))
+                    put("ml_present", JSONArray(a.features.present.toList()))
+                    put("ml_flow", a.flow)
+                    put("ml_min_samples", a.minSamples)
+                }
                 put("emotion_label", emotionLabel)
             })
 
-            // sensor_data
             put("sensor_data", JSONObject().apply {
                 put("battery_level", batteryLevel)
                 put("location", lastLocation)
                 put("app_switches", currentSwitches)
                 put("notification_count", notificationCount)
-                put("typo_rate", typoRate.toDouble())
+                put("typing_cadence", averageCadenceMs)
                 put("screen_on_time", screenOnTimeSeconds)
                 put("focused_app", currentFocusedApp)
                 activeMedia?.let { put("active_media", it) }
@@ -232,19 +259,17 @@ class ContextObjectBuilder(private val context: Context) {
         }
 
         Log.d(TAG, "Built ContextObject: stress=${offlineResult.stressScore}, " +
-                "app_switches=$currentSwitches, notifs=$notificationCount, " +
-                "battery=$batteryLevel, typo_rate=$typoRate")
+                "app_switches=$currentSwitches, notifs=$notificationCount, battery=$batteryLevel")
 
         return contextObject
     }
 
     /**
-     * Build and reset counters for a fresh snapshot interval.
+     * Build and reset counters for a fresh snapshot interval, recording this window to the baseline.
      */
     @Synchronized
-    fun buildAndReset(): JSONObject {
-        val ctx = buildContextObject()
-        // Reset accumulators for next interval
+    fun buildAndReset(recordBaseline: Boolean = true): JSONObject {
+        val ctx = buildContextObject(recordBaseline = recordBaseline)
         appSwitchCount = 0
         notificationCount = 0
         totalTypingDelayMs = 0

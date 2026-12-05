@@ -8,6 +8,8 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from config import as_float, as_int
+
 logger = logging.getLogger("friday.agent.notif")
 
 # App categories and their priority weight
@@ -50,11 +52,12 @@ class NotifAgent:
         db,
         chroma,
     ) -> dict[str, Any]:
-        sensor = ctx.get("sensor_data", {})
+        sensor = ctx.get("sensor_data") or {}
+        user_state = ctx.get("user_state") or {}
 
-        notif_count     = sensor.get("notification_count", 0)
-        notif_apps = sensor.get("notification_apps") or [] # optional list of app names
-        stress_score    = ctx.get("user_state", {}).get("stress_score", 0)
+        notif_count = as_int(sensor.get("notification_count"), 0)
+        notif_apps = sensor.get("notification_apps") or []
+        stress_score = as_float(user_state.get("stress_score"), 0.0)
 
         # Score each app
         app_scores  = self._score_apps(notif_apps)

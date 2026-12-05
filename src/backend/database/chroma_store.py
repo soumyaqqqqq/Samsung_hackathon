@@ -180,5 +180,22 @@ class ChromaStore:
             return True
         except Exception:
             return False
+
+    def clear_all(self) -> int:
+        """Delete all stored memories from the collection. Returns removed count."""
+        if self._col is None:
+            return 0
+        try:
+            count = self._col.count()
+            if count > 0 and self._client is not None:
+                self._client.delete_collection(self.COLLECTION_NAME)
+                self._col = self._client.get_or_create_collection(
+                    name=self.COLLECTION_NAME,
+                    metadata={"hnsw:space": "cosine"},
+                )
+            return count
+        except Exception as exc:
+            logger.exception("ChromaStore.clear_all failed: %s", exc)
+            return 0
     
    

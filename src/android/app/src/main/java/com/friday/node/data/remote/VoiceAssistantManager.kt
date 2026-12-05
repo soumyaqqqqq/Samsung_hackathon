@@ -3,7 +3,10 @@ package com.friday.node.data.remote
 import android.content.Context
 import android.media.MediaRecorder
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
+import com.friday.node.utils.CrisisDetector
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -24,20 +27,21 @@ enum class VoiceState {
 
 class VoiceAssistantManager(private val context: Context) {
     private val TAG = "FRIDAY_VoiceAssistant"
-    
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    @Volatile
     var state = VoiceState.IDLE
         private set
-        
+
     var lastTranscript = ""
         private set
-        
+
     var lastResponse = ""
         private set
-        
+
     var lastError = ""
         private set
 
-    // Callbacks for UI updates
     var onStateChanged: ((VoiceState) -> Unit)? = null
     var onResultReceived: ((transcript: String, response: String) -> Unit)? = null
     var onErrorOccurred: ((String) -> Unit)? = null
@@ -45,7 +49,7 @@ class VoiceAssistantManager(private val context: Context) {
     private var mediaRecorder: MediaRecorder? = null
     private var audioFile: File? = null
     private var webSocket: WebSocket? = null
-    
+
     private val client = OkHttpClient.Builder()
         .readTimeout(30, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
@@ -53,19 +57,15 @@ class VoiceAssistantManager(private val context: Context) {
         .build()
 
     fun startRecording() {
-        if (state != VoiceState.IDLE) return
-        
+        if (state == VoiceState.RECORDING || state == VoiceState.TRANSCRIBING) return
+
         lastError = ""
         lastTranscript = ""
         lastResponse = ""
-        
-        // 1. Prepare file
-        audioFile = File(context.cacheDir, "friday_voice_temp.aac")
-        if (audioFile?.exists() == true) {
-            audioFile?.delete()
-        }
 
-        // 2. Initialize MediaRecorder
+        audioFile = File(context.cacheDir, "friday_voice_temp.aac")
+        audioFile?.delete()
+
         try {
             val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 MediaRecorder(context)
@@ -73,7 +73,7 @@ class VoiceAssistantManager(private val context: Context) {
                 @Suppress("DEPRECATION")
                 MediaRecorder()
             }
-            
+
             recorder.apply {
                 setAudioSource(MediaRecorder.AudioSource.MIC)
                 setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
@@ -86,7 +86,6 @@ class VoiceAssistantManager(private val context: Context) {
             }
             mediaRecorder = recorder
             updateState(VoiceState.RECORDING)
-            Log.i(TAG, "Audio recording started: ${audioFile!!.absolutePath}")
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start MediaRecorder: ${e.message}", e)
             handleFailure("Microphone initialization failed: ${e.localizedMessage}")
@@ -95,15 +94,13 @@ class VoiceAssistantManager(private val context: Context) {
 
     fun stopRecordingAndTranscribe() {
         if (state != VoiceState.RECORDING) return
-        
-        // Stop recording
+
         try {
             mediaRecorder?.apply {
                 stop()
                 release()
             }
             mediaRecorder = null
-            Log.i(TAG, "Audio recording stopped successfully.")
         } catch (e: Exception) {
             Log.e(TAG, "Failed to stop MediaRecorder: ${e.message}", e)
             mediaRecorder = null
@@ -111,48 +108,55 @@ class VoiceAssistantManager(private val context: Context) {
 
         val file = audioFile
         if (file == null || !file.exists() || file.length() == 0L) {
+            file?.delete()
             handleFailure("Audio recording was empty.")
             return
         }
 
-        // Connect and send
         updateState(VoiceState.TRANSCRIBING)
         connectAndStreamAudio(file)
     }
 
     fun sendTextQuery(queryText: String) {
-        if (state != VoiceState.IDLE) return
-        
+        if (state == VoiceState.RECORDING || state == VoiceState.TRANSCRIBING) return
+
         lastError = ""
         lastTranscript = ""
         lastResponse = ""
-        
+
+        // Crisis check locally BEFORE any network call
+        if (CrisisDetector.detectCrisis(queryText)) {
+            CrisisDetector.showCrisisNotification(context)
+            lastTranscript = queryText
+            lastResponse = CrisisDetector.HELPLINE_MESSAGE
+            updateState(VoiceState.RESPONDING)
+            mainHandler.post { onResultReceived?.invoke(lastTranscript, lastResponse) }
+            return
+        }
+
         updateState(VoiceState.TRANSCRIBING)
-        
+
         val voiceUrl = WebSocketManager.getInstance().getVoiceWebSocketUrl()
         if (voiceUrl == null) {
             handleFailure("Not connected to FRIDAY Hub. Check network.")
             return
         }
 
-        Log.i(TAG, "Connecting to voice socket for text query: $voiceUrl")
+        val (authTs, authSig) = com.friday.node.utils.CryptoUtils.signAuthHeaders(context)
         val request = Request.Builder()
             .url(voiceUrl)
-            .header("ngrok-skip-browser-warning", "true")
+            .header("X-Friday-Timestamp", authTs)
+            .header("X-Friday-Signature", authSig)
             .build()
-        
+
         webSocket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                Log.i(TAG, "Voice WebSocket connection opened for text query.")
-                
-                // 1. Send start control message specifying format text
                 val startMsg = JSONObject().apply {
                     put("type", "voice_start")
                     put("format", "text")
                 }
                 webSocket.send(startMsg.toString())
-                
-                // 2. Send end control message carrying the text query
+
                 val endMsg = JSONObject().apply {
                     put("type", "voice_end")
                     put("text", queryText)
@@ -161,40 +165,46 @@ class VoiceAssistantManager(private val context: Context) {
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                Log.i(TAG, "Received text query response: $text")
+                var shouldClose = false
                 try {
                     val json = JSONObject(text)
                     val type = json.optString("type", "")
                     if (type == "VOICE_TRANSCRIPTION") {
+                        shouldClose = true
                         val error = json.optString("error", "")
                         if (error.isNotEmpty()) {
                             handleFailure("Error: $error")
                         } else {
-                            lastTranscript = json.optString("text", "")
-                            lastResponse = json.optString("response", "")
-                            
+                            val transcript = json.optString("text", "")
+                            val reply = json.optString("response", "")
+                            lastTranscript = transcript
+                            lastResponse = reply
+                            if (CrisisDetector.detectCrisis(transcript)) {
+                                CrisisDetector.showCrisisNotification(context)
+                                lastResponse = CrisisDetector.HELPLINE_MESSAGE
+                            }
                             updateState(VoiceState.RESPONDING)
-                            onResultReceived?.invoke(lastTranscript, lastResponse)
+                            mainHandler.post { onResultReceived?.invoke(lastTranscript, lastResponse) }
                         }
                     } else if (type == "VOICE_ERROR") {
-                        val error = json.optString("error", "")
-                        handleFailure("Hub error: $error")
+                        shouldClose = true
+                        handleFailure("Hub error: ${json.optString("error", "")}")
                     }
-                } catch (e: Exception) {
-                    Log.e(TAG, "Failed to parse message: ${e.message}")
+                } catch (_: Exception) {
+                    shouldClose = true
                     handleFailure("Invalid backend format.")
                 } finally {
-                    webSocket?.close(1000, "Normal closure")
+                    if (shouldClose) {
+                        webSocket.close(1000, "Normal closure")
+                        this@VoiceAssistantManager.webSocket = null
+                    }
                 }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                Log.e(TAG, "Voice WebSocket failure: ${t.message}", t)
+                if (this@VoiceAssistantManager.webSocket !== webSocket || state == VoiceState.IDLE) return
+                this@VoiceAssistantManager.webSocket = null
                 handleFailure("Failed to connect to Voice Engine: ${t.message}")
-            }
-
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                Log.i(TAG, "Voice WebSocket closed: $code / $reason")
             }
         })
     }
@@ -202,40 +212,37 @@ class VoiceAssistantManager(private val context: Context) {
     private fun connectAndStreamAudio(file: File) {
         val voiceUrl = WebSocketManager.getInstance().getVoiceWebSocketUrl()
         if (voiceUrl == null) {
+            file.delete()
             handleFailure("Not connected to FRIDAY Hub. Check network.")
             return
         }
 
-        Log.i(TAG, "Connecting to voice socket: $voiceUrl")
+        val (authTs, authSig) = com.friday.node.utils.CryptoUtils.signAuthHeaders(context)
         val request = Request.Builder()
             .url(voiceUrl)
-            .header("ngrok-skip-browser-warning", "true")
+            .header("X-Friday-Timestamp", authTs)
+            .header("X-Friday-Signature", authSig)
             .build()
-        
+
         webSocket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                Log.i(TAG, "Voice WebSocket connection opened.")
-                
-                // 1. Send start control message
                 val startMsg = JSONObject().apply {
                     put("type", "voice_start")
                     put("format", "aac")
                 }
                 webSocket.send(startMsg.toString())
-                
-                // 2. Read file bytes and send binary
+
                 try {
                     val bytes = file.readBytes()
-                    Log.i(TAG, "Streaming audio payload size: ${bytes.size} bytes")
                     webSocket.send(bytes.toByteString())
                 } catch (e: Exception) {
-                    Log.e(TAG, "Failed to read/send audio bytes: ${e.message}")
                     webSocket.close(1011, "Failed to read audio file")
                     handleFailure("Failed to send audio data.")
                     return
+                } finally {
+                    file.delete()
                 }
 
-                // 3. Send end control message
                 val endMsg = JSONObject().apply {
                     put("type", "voice_end")
                 }
@@ -243,67 +250,80 @@ class VoiceAssistantManager(private val context: Context) {
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                Log.i(TAG, "Received voice response: $text")
+                var shouldClose = false
                 try {
                     val json = JSONObject(text)
                     val type = json.optString("type", "")
                     if (type == "VOICE_TRANSCRIPTION") {
+                        shouldClose = true
                         val error = json.optString("error", "")
                         if (error.isNotEmpty()) {
                             handleFailure("Transcription error: $error")
                         } else {
-                            lastTranscript = json.optString("text", "")
-                            lastResponse = json.optString("response", "")
-                            
+                            val transcript = json.optString("text", "")
+                            val reply = json.optString("response", "")
+                            lastTranscript = transcript
+                            lastResponse = reply
+                            if (CrisisDetector.detectCrisis(transcript)) {
+                                CrisisDetector.showCrisisNotification(context)
+                                lastResponse = CrisisDetector.HELPLINE_MESSAGE
+                            }
                             updateState(VoiceState.RESPONDING)
-                            onResultReceived?.invoke(lastTranscript, lastResponse)
+                            mainHandler.post { onResultReceived?.invoke(lastTranscript, lastResponse) }
                         }
                     } else if (type == "VOICE_ERROR") {
-                        val error = json.optString("error", "")
-                        handleFailure("Hub error: $error")
+                        shouldClose = true
+                        handleFailure("Hub error: ${json.optString("error", "")}")
                     }
-                } catch (e: Exception) {
-                    Log.e(TAG, "Failed to parse message: ${e.message}")
+                } catch (_: Exception) {
+                    shouldClose = true
                     handleFailure("Invalid backend format.")
                 } finally {
-                    webSocket?.close(1000, "Normal closure")
+                    if (shouldClose) {
+                        webSocket.close(1000, "Normal closure")
+                        this@VoiceAssistantManager.webSocket = null
+                    }
                 }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                Log.e(TAG, "Voice WebSocket failure: ${t.message}", t)
+                file.delete()
+                if (this@VoiceAssistantManager.webSocket !== webSocket || state == VoiceState.IDLE) return
+                this@VoiceAssistantManager.webSocket = null
                 handleFailure("Failed to connect to Voice Engine: ${t.message}")
-            }
-
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                Log.i(TAG, "Voice WebSocket closed: $code / $reason")
             }
         })
     }
 
     fun cancel() {
+        val activeWs = webSocket
+        webSocket = null
+        updateState(VoiceState.IDLE)
+
         try {
             mediaRecorder?.apply {
                 stop()
                 release()
             }
-        } catch (e: Exception) {}
+        } catch (_: Exception) {}
         mediaRecorder = null
-        
-        webSocket?.close(1000, "Canceled by user")
-        webSocket = null
-        
-        updateState(VoiceState.IDLE)
+        audioFile?.delete()
+        audioFile = null
+
+        activeWs?.close(1000, "Canceled by user")
     }
 
     private fun updateState(newState: VoiceState) {
         state = newState
-        onStateChanged?.invoke(newState)
+        mainHandler.post { onStateChanged?.invoke(newState) }
     }
 
     private fun handleFailure(msg: String) {
         lastError = msg
-        updateState(VoiceState.ERROR)
-        onErrorOccurred?.invoke(msg)
+        state = VoiceState.ERROR
+        mainHandler.post {
+            onStateChanged?.invoke(VoiceState.ERROR)
+            onErrorOccurred?.invoke(msg)
+        }
     }
 }

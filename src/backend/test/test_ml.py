@@ -1,0 +1,385 @@
+"""Tests for the shared on-device/hub stress model (src/backend/ml)."""
+
+import json
+import math
+import sys
+import unittest
+from pathlib import Path
+
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+from ml.features import FeatureInput, assess, band_for, featurize  # noqa: E402
+from ml.spec import load_spec  # noqa: E402
+
+SPEC = load_spec()
+FULL_BASE = {
+    "metric_app_switches": (5.0, 1.0, 30),
+    "metric_notifications": (3.0, 2.0, 30),
+    "metric_typing_cadence": (250.0, 80.0, 30),
+}
+
+
+def inp(**kw):
+    base = dict(app_switches=0, notifications=0, typing_cadence_ms=0, screen_on_sec=0,
+                hour=14, focused_app=None, domain_category=None, baselines={})
+    base.update(kw)
+    return FeatureInput(**base)
+
+
+class FeatureTests(unittest.TestCase):
+    def test_feature_order_matches_spec(self):
+        x, present = featurize(inp(), SPEC)
+        self.assertEqual(len(x), 14)
+        self.assertEqual(len(present), 14)
+
+    def test_z_features_missing_without_baseline(self):
+        x, present = featurize(inp(app_switches=10, notifications=3, typing_cadence_ms=200), SPEC)
+        self.assertEqual(present[0:3], [False, False, False])
+        self.assertEqual(x[0:3], [0.0, 0.0, 0.0])
+
+    def test_z_clip(self):
+        x, present = featurize(inp(app_switches=50, baselines=FULL_BASE), SPEC)
+        self.assertTrue(present[0])
+        self.assertEqual(x[0], 4.0)
+
+    def test_raw_features(self):
+        x, _ = featurize(inp(app_switches=30, notifications=20, typing_cadence_ms=100, screen_on_sec=7200), SPEC)
+        f = dict(zip(SPEC["features"], x))
+        self.assertEqual(f["raw_switches"], 1.0)
+        self.assertEqual(f["raw_notifs"], 1.0)
+        self.assertEqual(f["typing_fast"], 1.0)
+        self.assertEqual(f["typing_slow"], 0.0)
+        self.assertEqual(f["screen_on_norm"], 1.0)
+        self.assertEqual(f["screen_long"], 0.5)
+
+    def test_categories(self):
+        def cats(**kw):
+            f = dict(zip(SPEC["features"], featurize(inp(**kw), SPEC)[0]))
+            return f["cat_work"], f["cat_social"], f["cat_media"]
+
+        self.assertEqual(cats(domain_category="DEVELOPMENT"), (1.0, 0.0, 0.0))
+        self.assertEqual(cats(domain_category="COMMUNICATION"), (0.0, 1.0, 0.0))
+        self.assertEqual(cats(focused_app="com.github.android"), (1.0, 0.0, 0.0))
+
+    def test_bands(self):
+        self.assertEqual(band_for(74, SPEC), "FOCUS_SHIELD")
+        self.assertEqual(band_for(75, SPEC), "CRITICAL")
+        self.assertEqual(band_for(49, SPEC), "STABLE")
+        self.assertEqual(band_for(50, SPEC), "ELEVATED")
+
+    def test_flow_guardrail(self):
+        hot = [5.0] * 14
+        r = assess(inp(app_switches=2, notifications=1, domain_category="DEVELOPMENT"), SPEC, weights=hot, bias=5.0)
+        self.assertTrue(r["flow"])
+        self.assertLessEqual(r["score"], 40)
+        r2 = assess(inp(app_switches=10, notifications=1, domain_category="DEVELOPMENT"), SPEC, weights=hot, bias=5.0)
+        self.assertEqual(r2["status"], "FLOW_STATE")
+
+    def test_confidence_learning(self):
+        few = {k: (v[0], v[1], 3) for k, v in FULL_BASE.items()}
+        r = assess(inp(app_switches=5, typing_cadence_ms=250, baselines=few), SPEC)
+        self.assertTrue(r["learning"])
+        # p = 0.9 via bias only (zero weights), all 30 samples, cadence present
+        bias = math.log(0.9 / 0.1)
+        r = assess(inp(app_switches=5, notifications=3, typing_cadence_ms=250, baselines=FULL_BASE),
+                   SPEC, weights=[0.0] * 14, bias=bias)
+        coverage = sum(r["present"]) / 14
+        self.assertFalse(r["learning"])
+        self.assertEqual(r["confidence"], math.floor(100 * 1.0 * coverage * (0.5 + 0.5 * 0.8) + 0.5))
+
+    def test_no_nan(self):
+        zero_std = {k: (v[0], 0.0, 30) for k, v in FULL_BASE.items()}
+        r = assess(inp(typing_cadence_ms=0, screen_on_sec=-5, baselines=zero_std), SPEC)
+        self.assertTrue(math.isfinite(r["p"]))
+        self.assertTrue(0 <= r["score"] <= 100)
+
+
+class ExtensionThresholdTests(unittest.TestCase):
+    def test_extension_threshold_matches_spec(self):
+        js = (BACKEND_DIR.parent / "laptop" / "content.js").read_text()
+        self.assertIn(f"const FRIDAY_FOCUS_SHIELD_THRESHOLD = {SPEC['bands']['focus_shield']};", js)
+        self.assertNotIn("stressScore >= 70", js)
+        self.assertNotIn("clampedScore >= 65", js)
+
+
+class DefaultFitTests(unittest.TestCase):
+    def test_legacy_matches_audit_cases(self):
+        from ml.legacy_rules import legacy_score
+
+        self.assertGreaterEqual(legacy_score(inp(app_switches=15, notifications=5, typing_cadence_ms=700, screen_on_sec=300)), 50)
+        flow = inp(app_switches=10, notifications=1, typing_cadence_ms=220,
+                   focused_app="com.github.android", domain_category="DEVELOPMENT")
+        self.assertLessEqual(legacy_score(flow), 40)
+
+    def test_defaults_close_to_legacy(self):
+        from ml.fit_defaults import grid
+        from ml.legacy_rules import legacy_score
+
+        points = grid()
+        mad = sum(abs(assess(i, SPEC)["score"] - legacy_score(i)) for i in points) / len(points)
+        self.assertLessEqual(mad, 8.0, f"mean abs diff {mad:.2f}")
+
+    def test_time_of_day_has_no_default_effect(self):
+        night = assess(inp(app_switches=10, notifications=5, hour=2), SPEC)["score"]
+        day = assess(inp(app_switches=10, notifications=5, hour=14), SPEC)["score"]
+        self.assertLessEqual(abs(night - day), 2)
+
+    def test_audit_cases_keep_their_status(self):
+        elevated = assess(inp(app_switches=15, notifications=5, typing_cadence_ms=700, screen_on_sec=300), SPEC)
+        self.assertEqual(elevated["status"], "ELEVATED_STRESS")
+        self.assertGreaterEqual(elevated["score"], 50)
+        flow = assess(inp(app_switches=10, notifications=1, typing_cadence_ms=220,
+                          focused_app="com.github.android", domain_category="DEVELOPMENT"), SPEC)
+        self.assertEqual(flow["status"], "FLOW_STATE")
+
+    def test_parity_fixture_matches_python(self):
+        import json
+
+        from ml.spec import DEFAULT_SPEC_PATH
+
+        cases = json.loads((DEFAULT_SPEC_PATH.parent / "ml_parity_cases.json").read_text())
+        self.assertGreaterEqual(len(cases), 30)
+        for case in cases:
+            i = dict(case["input"])
+            i["baselines"] = {k: tuple(v) for k, v in i["baselines"].items()}
+            got = assess(FeatureInput(**i), SPEC)
+            exp = case["expected"]
+            for key in ("score", "band", "status", "confidence", "learning", "present"):
+                self.assertEqual(got[key], exp[key], f"{key} in {case['input']}")
+            self.assertAlmostEqual(got["p"], exp["p"], places=6)
+            for a, b in zip(got["features"], exp["features"]):
+                self.assertAlmostEqual(a, b, places=6)
+
+
+def _synthetic(n):
+    """y = 1 iff raw_switches > 0.5 (feature index 3)."""
+    out = []
+    for i in range(n):
+        x = [0.0] * 14
+        x[3] = 0.9 if i % 2 else 0.1
+        out.append({"id": f"t{i}", "ts": 1000 + i, "features": x, "present": [True] * 14,
+                    "p": 0.5, "label": i % 2, "label_source": "checkin"})
+    return out
+
+
+class TrainTests(unittest.TestCase):
+    def test_should_retrain_thresholds(self):
+        from ml.train import should_retrain
+
+        self.assertFalse(should_retrain(19, 10, SPEC))
+        self.assertFalse(should_retrain(20, 4, SPEC))
+        self.assertTrue(should_retrain(20, 5, SPEC))
+
+    def test_train_improves_separable(self):
+        from ml.train import logloss, train
+
+        d = SPEC["defaults"]
+        r = train(_synthetic(60), d["weights"], d["bias"], SPEC)
+        hold = [s for s in _synthetic(60) if s["id"] in set(r["holdout_ids"])]
+        self.assertLess(r["holdout_logloss"], logloss(hold, d["weights"], d["bias"]))
+
+    def test_clip_and_holdout(self):
+        from ml.train import train
+
+        d = SPEC["defaults"]
+        data = _synthetic(60)
+        r = train(data, d["weights"], d["bias"], SPEC)
+        for w, dw in zip(r["weights"], d["weights"]):
+            self.assertLessEqual(abs(w - dw), SPEC["training"]["clip"] + 1e-9)
+        self.assertEqual(r["holdout_ids"], [s["id"] for s in data[-12:]])
+        self.assertEqual(r["trained_until_ts"], data[-13]["ts"])
+
+
+class ReviewFixTests(unittest.TestCase):
+    def test_holdout_at_least_min_accept(self):
+        from ml.train import train
+
+        d = SPEC["defaults"]
+        r = train(_synthetic(20), d["weights"], d["bias"], SPEC)
+        self.assertGreaterEqual(len(r["holdout_ids"]), SPEC["training"]["min_accept_samples"])
+
+    def test_valid_sample_rejects_non_finite(self):
+        from ml.store import valid_sample
+
+        good = _synthetic(1)[0]
+        self.assertTrue(valid_sample(good, 14))
+        self.assertFalse(valid_sample({**good, "features": [float("nan")] + [0.0] * 13}, 14))
+        self.assertFalse(valid_sample({**good, "present": ["yes"] * 14}, 14))
+        self.assertFalse(valid_sample({**good, "label": True}, 14))
+
+
+class HubSyncTests(unittest.TestCase):
+    """ML_SAMPLES_SYNC / ACK and same-model STRESS_ASSESSMENT on /ws/android."""
+
+    def setUp(self):
+        import os
+        import tempfile
+
+        from config import settings
+
+        self.settings = settings
+        self._tmp = tempfile.TemporaryDirectory()
+        self._orig = (settings.SQLITE_PATH, settings.CHROMA_PATH, settings.ENCRYPTION_KEY_PATH, settings.ENFORCE_HMAC)
+        settings.SQLITE_PATH = os.path.join(self._tmp.name, "api.db")
+        settings.CHROMA_PATH = os.path.join(self._tmp.name, "chroma")
+        settings.ENCRYPTION_KEY_PATH = os.path.join(self._tmp.name, ".enc.key")
+        settings.ENFORCE_HMAC = False  # signing is covered by test_audit_fixes; these test the ML protocol
+
+    def tearDown(self):
+        s = self.settings
+        s.SQLITE_PATH, s.CHROMA_PATH, s.ENCRYPTION_KEY_PATH, s.ENFORCE_HMAC = self._orig
+        self._tmp.cleanup()
+
+    def _client(self):
+        from unittest.mock import patch
+
+        from fastapi.testclient import TestClient
+
+        import main as main_mod
+        from test_audit_fixes import DummyChroma
+
+        self._patches = [patch("main.ChromaStore", return_value=DummyChroma()),
+                         patch("main.start_discovery_service", return_value=(None, None))]
+        for p in self._patches:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in self._patches])
+        return TestClient(main_mod.app)
+
+    @staticmethod
+    def _until(ws, wanted, limit=10):
+        seen = []
+        for _ in range(limit):
+            m = ws.receive_json()
+            seen.append(m.get("type") or m.get("error"))
+            if m.get("type") == wanted or m.get("error") == wanted:
+                return m, seen
+        raise AssertionError(f"{wanted} not received; saw {seen}")
+
+    @staticmethod
+    def _samples(n, start=0):
+        return [{"id": f"s{i}", "ts": 1000 + i, "features": [0.1] * 14, "present": [True] * 14,
+                 "p": 0.4, "label": i % 2, "label_source": "checkin"} for i in range(start, start + n)]
+
+    def _sync(self, samples, spec_version=None):
+        return {"type": "ML_SAMPLES_SYNC", "device_id": "d1",
+                "spec_version": SPEC["spec_version"] if spec_version is None else spec_version,
+                "current_model": {"version": "local-1", "weights": SPEC["defaults"]["weights"],
+                                  "bias": SPEC["defaults"]["bias"]},
+                "samples": samples}
+
+    def _context(self, user_state):
+        return {"metadata": {"timestamp": 1700000000000, "device_id": "d1", "session_id": "s1", "message_id": "m1"},
+                "user_state": user_state, "sensor_data": {"battery_level": 80}}
+
+    def test_sync_idempotent(self):
+        import main as main_mod
+        from ml import store
+
+        with self._client() as client:
+            with client.websocket_connect("/ws/android") as ws:
+                ws.send_json(self._sync(self._samples(3)))
+                ack1, _ = self._until(ws, "ML_SAMPLES_ACK")
+                ws.send_json(self._sync(self._samples(3)))
+                ack2, _ = self._until(ws, "ML_SAMPLES_ACK")
+            self.assertEqual(sorted(ack1["ids"]), ["s0", "s1", "s2"])
+            self.assertEqual(sorted(ack2["ids"]), ["s0", "s1", "s2"])
+            self.assertEqual(len(store.labelled_samples(main_mod.db, "d1")), 3)
+
+    def test_spec_mismatch_acks_nothing(self):
+        with self._client() as client:
+            with client.websocket_connect("/ws/android") as ws:
+                ws.send_json(self._sync(self._samples(2), spec_version=999))
+                ack, _ = self._until(ws, "ML_SAMPLES_ACK")
+        self.assertEqual(ack["ids"], [])
+
+    def test_batch_too_large(self):
+        with self._client() as client:
+            with client.websocket_connect("/ws/android") as ws:
+                ws.send_json(self._sync(self._samples(201)))
+                self._until(ws, "batch_too_large")
+
+    def test_assessment_uses_same_model(self):
+        case = json.loads((Path(__file__).resolve().parents[2] / "shared" / "ml_parity_cases.json").read_text())[0]
+        exp = case["expected"]
+        flow = assess(FeatureInput(**{**case["input"], "baselines": {k: tuple(v) for k, v in case["input"]["baselines"].items()}}), SPEC)["flow"]
+        n_min = min(v[2] for v in case["input"]["baselines"].values()) if len(case["input"]["baselines"]) == 3 else 0
+        with self._client() as client:
+            with client.websocket_connect("/ws/android") as ws:
+                ws.send_json(self._context({"stress_score": exp["score"], "ml_features": exp["features"],
+                                            "ml_present": exp["present"], "ml_flow": flow, "ml_min_samples": n_min}))
+                a, _ = self._until(ws, "STRESS_ASSESSMENT")
+        self.assertEqual(a["score"], exp["score"])
+        self.assertEqual(a["band"], exp["band"])
+        self.assertEqual(a["confidence"], exp["confidence"])
+        self.assertEqual(a["source"], "hub")
+
+    def test_old_phone_no_assessment(self):
+        with self._client() as client:
+            with client.websocket_connect("/ws/android") as ws:
+                ws.send_json(self._context({"stress_score": 10}))
+                ws.send_json(self._sync([]))
+                _, seen = self._until(ws, "ML_SAMPLES_ACK")
+        self.assertNotIn("STRESS_ASSESSMENT", seen)
+
+    def test_model_update_sent_after_enough_labels(self):
+        with self._client() as client:
+            with client.websocket_connect("/ws/android") as ws:
+                ws.send_json(self._sync(self._samples(19)))
+                ws.send_json(self._sync([]))  # second ACK proves no MODEL_UPDATE came between
+                self._until(ws, "ML_SAMPLES_ACK")
+                _, seen = self._until(ws, "ML_SAMPLES_ACK")
+                self.assertNotIn("MODEL_UPDATE", seen)
+                ws.send_json(self._sync(self._samples(6, start=19)))
+                upd, _ = self._until(ws, "MODEL_UPDATE")
+                self.assertEqual(len(upd["weights"]), 14)
+                self.assertEqual(upd["spec_version"], SPEC["spec_version"])
+                self.assertTrue(upd["version"].startswith("hub-d1-"))
+                self.assertEqual(len(upd["holdout_ids"]), 5)
+                # Only 2 new labels since that training: no new update.
+                ws.send_json(self._sync(self._samples(2, start=25)))
+                ws.send_json(self._sync([]))
+                self._until(ws, "ML_SAMPLES_ACK")
+                _, seen = self._until(ws, "ML_SAMPLES_ACK")
+                self.assertNotIn("MODEL_UPDATE", seen)
+
+    def test_hub_scores_with_phone_reported_model(self):
+        """A hub model the phone rejected or reset must not drive the hub's score."""
+        import main as main_mod
+        from ml import store
+
+        with self._client() as client:
+            with client.websocket_connect("/ws/android") as ws:
+                ws.send_json(self._sync([]))
+                self._until(ws, "ML_SAMPLES_ACK")
+            store.save_model(main_mod.db, "d1", "hub-d1-1", "hub", [9.0] * 14, 9.0, 0)
+            self.assertEqual(store.latest_weights(main_mod.db, "d1", SPEC)[2], "local-1")
+
+    def test_bad_current_model_not_stored(self):
+        import main as main_mod
+        from ml import store
+
+        with self._client() as client:
+            with client.websocket_connect("/ws/android") as ws:
+                msg = self._sync([])
+                msg["current_model"]["weights"] = ["x"] * 14
+                ws.send_json(msg)
+                self._until(ws, "ML_SAMPLES_ACK")
+            self.assertEqual(store.latest_weights(main_mod.db, "d1", SPEC)[2], "default")
+
+    def test_delete_my_data_wipes_ml(self):
+        import main as main_mod
+        from ml import store
+
+        with self._client() as client:
+            with client.websocket_connect("/ws/android") as ws:
+                ws.send_json(self._sync(self._samples(2)))
+                self._until(ws, "ML_SAMPLES_ACK")
+            self.assertEqual(client.delete("/api/my-data").status_code, 200)
+            self.assertEqual(store.labelled_samples(main_mod.db, "d1"), [])
+            self.assertEqual(store.latest_weights(main_mod.db, "d1", SPEC)[2], "default")
+
+
+if __name__ == "__main__":
+    unittest.main()

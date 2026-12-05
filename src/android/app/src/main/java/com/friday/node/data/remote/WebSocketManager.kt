@@ -1,32 +1,39 @@
 package com.friday.node.data.remote
 
-import android.content.Context
-import android.content.Intent
 import android.app.NotificationManager
 import android.app.PendingIntent
-import android.content.BroadcastReceiver
-import android.content.IntentFilter
-import android.net.Uri
-import android.os.Build
+import android.content.Context
+import android.content.Intent
 import android.util.Log
+import androidx.core.app.NotificationCompat
 import com.friday.node.data.local.EventEntity
 import com.friday.node.data.local.RoomDatabase
+import com.friday.node.utils.CrisisDetector
+import com.friday.node.utils.CryptoUtils
 import com.friday.node.utils.LocalFallbackEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import org.json.JSONArray
+import android.provider.Settings
 import org.json.JSONObject
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 class WebSocketManager private constructor() {
     private val TAG = "FRIDAY_WebSocketManager"
+    private val wsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val flushMutex = Mutex()
     private val client = OkHttpClient.Builder()
         .readTimeout(10, TimeUnit.SECONDS)
         .writeTimeout(10, TimeUnit.SECONDS)
@@ -34,15 +41,22 @@ class WebSocketManager private constructor() {
         .build()
 
     private var webSocket: WebSocket? = null
+    private var reconnectJob: Job? = null
+    @Volatile
     private var isConnected = false
+    @Volatile
     private var serverUrl: String? = null
     private var context: Context? = null
+    @Volatile
     private var activeConnectionId: String? = null
-    
-    // UI state callback
+    @Volatile
+    private var lastOfflineCardTimeMs: Long = 0L
+
     var onConnectionStateChanged: ((Boolean) -> Unit)? = null
 
     companion object {
+        private const val OFFLINE_CARD_COOLDOWN_MS = 10 * 60 * 1000L
+
         @Volatile
         private var instance: WebSocketManager? = null
 
@@ -80,30 +94,42 @@ class WebSocketManager private constructor() {
 
     private fun attemptReconnection() {
         val url = serverUrl ?: return
-        CoroutineScope(Dispatchers.IO).launch {
+        reconnectJob?.cancel()
+        reconnectJob = wsScope.launch {
             delay(5000)
-            if (!isConnected && serverUrl == url) {
-                Log.i(TAG, "Attempting automatic reconnection to $url...")
+            if (!isConnected && serverUrl == url && activeConnectionId == null) {
+                Log.i(TAG, "Attempting automatic reconnection...")
                 connect(url)
             }
         }
     }
 
+    private fun broadcastConnChange(connected: Boolean) {
+        val ctx = context ?: return
+        onConnectionStateChanged?.invoke(connected)
+        ctx.sendBroadcast(Intent("com.friday.node.CONNECTION_STATE_CHANGED").apply {
+            setPackage(ctx.packageName)
+            putExtra("is_connected", connected)
+        })
+    }
+
     fun connect(url: String) {
-        if (isConnected && serverUrl == url) {
-            Log.i(TAG, "Already connected to $url. Skipping connection attempt.")
+        if ((isConnected || activeConnectionId != null) && serverUrl == url) {
             return
         }
 
-        disconnect()
+        reconnectJob?.cancel()
+        disconnectInternal(broadcastDisconnected = false)
         this.serverUrl = url
-        val connectionId = java.util.UUID.randomUUID().toString()
+        val connectionId = UUID.randomUUID().toString()
         this.activeConnectionId = connectionId
 
         Log.i(TAG, "Connecting to target hub: $url")
+        val (authTs, authSig) = CryptoUtils.signAuthHeaders(context)
         val request = Request.Builder()
             .url(url)
-            .header("ngrok-skip-browser-warning", "true")
+            .header("X-Friday-Timestamp", authTs)
+            .header("X-Friday-Signature", authSig)
             .build()
         val newWebSocket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
@@ -111,21 +137,18 @@ class WebSocketManager private constructor() {
                     webSocket.close(1000, "Stale connection")
                     return
                 }
-                Log.i(TAG, "WebSocket Connection successfully established!")
+                Log.i(TAG, "WebSocket connection established.")
                 isConnected = true
                 this@WebSocketManager.webSocket = webSocket
-                onConnectionStateChanged?.invoke(true)
-                context?.sendBroadcast(android.content.Intent("com.friday.node.CONNECTION_STATE_CHANGED").apply {
-                    putExtra("is_connected", true)
-                })
+                broadcastConnChange(true)
                 flushLocalCache()
+                syncMlSamples()
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
                 if (connectionId != this@WebSocketManager.activeConnectionId) {
                     return
                 }
-                Log.d(TAG, "Received message from Hub: $text")
                 handleBackendMessage(text)
             }
 
@@ -135,10 +158,8 @@ class WebSocketManager private constructor() {
                 }
                 Log.e(TAG, "WebSocket connection failure: ${t.message}")
                 isConnected = false
-                onConnectionStateChanged?.invoke(false)
-                context?.sendBroadcast(android.content.Intent("com.friday.node.CONNECTION_STATE_CHANGED").apply {
-                    putExtra("is_connected", false)
-                })
+                this@WebSocketManager.activeConnectionId = null
+                broadcastConnChange(false)
                 attemptReconnection()
             }
 
@@ -146,13 +167,7 @@ class WebSocketManager private constructor() {
                 if (connectionId != this@WebSocketManager.activeConnectionId) {
                     return
                 }
-                Log.w(TAG, "WebSocket closing: $code / $reason")
                 isConnected = false
-                onConnectionStateChanged?.invoke(false)
-                context?.sendBroadcast(android.content.Intent("com.friday.node.CONNECTION_STATE_CHANGED").apply {
-                    putExtra("is_connected", false)
-                })
-                attemptReconnection()
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
@@ -161,24 +176,14 @@ class WebSocketManager private constructor() {
                 }
                 Log.i(TAG, "WebSocket closed.")
                 isConnected = false
-                onConnectionStateChanged?.invoke(false)
-                context?.sendBroadcast(android.content.Intent("com.friday.node.CONNECTION_STATE_CHANGED").apply {
-                    putExtra("is_connected", false)
-                })
+                this@WebSocketManager.activeConnectionId = null
+                broadcastConnChange(false)
                 attemptReconnection()
             }
         })
         this.webSocket = newWebSocket
     }
 
-    /**
-     * Parse and dispatch backend messages based on their `type` field.
-     *
-     * Backend sends these message types:
-     * - FRIDAY_CARD: Decision/action card from orchestrator
-     * - ACK: Batch acknowledgment every 100 messages
-     * - error: Validation/HMAC errors
-     */
     private fun handleBackendMessage(text: String) {
         val ctx = context ?: return
         try {
@@ -186,18 +191,52 @@ class WebSocketManager private constructor() {
             val type = json.optString("type", "")
 
             when (type) {
+                "ML_SAMPLES_ACK" -> {
+                    val ids = json.optJSONArray("ids") ?: return
+                    val list = List(ids.length()) { ids.getString(it) }
+                    if (list.isNotEmpty()) RoomDatabase.getInstance(ctx).mlRepository.markUploaded(list)
+                }
+
+                "MODEL_UPDATE" -> {
+                    val w = json.getJSONArray("weights")
+                    val ids = json.optJSONArray("holdout_ids")
+                    val update = com.friday.node.ml.HubModelUpdate(
+                        version = json.getString("version"),
+                        specVersion = json.getInt("spec_version"),
+                        weights = DoubleArray(w.length()) { w.getDouble(it) },
+                        bias = json.getDouble("bias"),
+                        holdoutIds = List(ids?.length() ?: 0) { ids!!.getString(it) },
+                        trainedUntilTs = json.getLong("trained_until_ts")
+                    )
+                    wsScope.launch {
+                        try {
+                            val result = com.friday.node.ml.ModelStore.get(ctx).considerHubUpdate(update, System.currentTimeMillis())
+                            Log.i(TAG, "Hub model ${update.version}: $result")
+                        } catch (e: Exception) {
+                            Log.e(TAG, "Hub model update failed: ${e.message}")
+                        }
+                    }
+                }
+
+                "STRESS_ASSESSMENT" -> {
+                    ctx.sendBroadcast(Intent("com.friday.node.HUB_ASSESSMENT").apply {
+                        setPackage(ctx.packageName)
+                        putExtra("score", json.optInt("score", -1))
+                        putExtra("ts", System.currentTimeMillis())
+                    })
+                }
+
                 "FRIDAY_CARD" -> {
-                    // Full decision card from backend orchestrator
                     val actionId = json.optString("action_id", "")
                     val message = json.optString("message", "")
                     val score = json.optDouble("score", 0.0)
                     val condition = json.optString("condition", "default")
                     val agent = json.optString("agent", "decision")
 
-                    Log.i(TAG, "FRIDAY_CARD received: action=$actionId, score=$score, condition=$condition, agent=$agent")
+                    Log.i(TAG, "FRIDAY_CARD received: action=$actionId, score=$score, agent=$agent")
 
-                    // Broadcast detailed action to UI
                     val intent = Intent("com.friday.node.ACTION_RECEIVED").apply {
+                        setPackage(ctx.packageName)
                         putExtra("action_payload", text)
                         putExtra("action_id", actionId)
                         putExtra("suggested_action", message)
@@ -212,26 +251,32 @@ class WebSocketManager private constructor() {
                     val actionId = json.optString("action_id", "act_handoff_${System.currentTimeMillis()}")
                     val message = json.optString("message", "Resume leftover task")
                     val url = if (type == "MEDIA_HANDOFF") {
-                        val videoId = json.optString("video_id", "")
+                        val videoId = json.optString("video_id", "").trim()
                         val timestamp = json.optInt("playback_timestamp_seconds", 0)
-                        "https://www.youtube.com/watch?v=${videoId}&t=${timestamp}s"
+                        if (videoId.isNotEmpty()) {
+                            "https://www.youtube.com/watch?v=${videoId}&t=${timestamp}s"
+                        } else {
+                            "https://www.youtube.com"
+                        }
                     } else {
                         json.optString("url", "")
                     }
 
-                    Log.i(TAG, "Handoff received: action=$actionId, message=$message, url=$url")
-
-                    // Broadcast detailed action to UI
                     val intent = Intent("com.friday.node.ACTION_RECEIVED").apply {
+                        setPackage(ctx.packageName)
                         putExtra("action_payload", text)
                         putExtra("action_id", actionId)
                         putExtra("suggested_action", message)
                     }
                     ctx.sendBroadcast(intent)
 
-                    // Post high-priority system notification
+                    if (!CrisisDetector.hasNotificationPermission(ctx)) {
+                        Log.w(TAG, "POST_NOTIFICATIONS denied; skipping handoff notification")
+                        return
+                    }
+                    CrisisDetector.ensureTelemetryChannel(ctx)
                     val manager = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                    
+
                     val resumeIntent = Intent("com.friday.node.RESUME_HANDOFF_NOTIFICATION").apply {
                         setPackage(ctx.packageName)
                         putExtra("action_id", actionId)
@@ -257,12 +302,13 @@ class WebSocketManager private constructor() {
                         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                     )
 
-                    val notification = androidx.core.app.NotificationCompat.Builder(ctx, "FRIDAY_CORE_TELEMETRY")
+                    val notification = NotificationCompat.Builder(ctx, "FRIDAY_CORE_TELEMETRY")
                         .setContentTitle(if (type == "MEDIA_HANDOFF") "Resume Watching Video" else "Resume Reading Page")
                         .setContentText(message)
                         .setSmallIcon(android.R.drawable.ic_media_play)
-                        .setPriority(androidx.core.app.NotificationCompat.PRIORITY_HIGH)
-                        .setDefaults(androidx.core.app.NotificationCompat.DEFAULT_ALL)
+                        .setPriority(NotificationCompat.PRIORITY_HIGH)
+                        .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                        .setDefaults(NotificationCompat.DEFAULT_ALL)
                         .setAutoCancel(true)
                         .addAction(android.R.drawable.ic_menu_slideshow, "Resume", resumePending)
                         .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Dismiss", dismissPending)
@@ -273,8 +319,11 @@ class WebSocketManager private constructor() {
 
                 "INACTIVITY_DIGEST_RESPONSE" -> {
                     val summary = json.optString("summary", "")
-                    Log.i(TAG, "INACTIVITY_DIGEST_RESPONSE received: summary=$summary")
+                    if (CrisisDetector.detectCrisis(summary)) {
+                        CrisisDetector.showCrisisNotification(ctx)
+                    }
                     val intent = Intent("com.friday.node.INACTIVITY_DIGEST_RECEIVED").apply {
+                        setPackage(ctx.packageName)
                         putExtra("summary", summary)
                     }
                     ctx.sendBroadcast(intent)
@@ -286,13 +335,12 @@ class WebSocketManager private constructor() {
                 }
 
                 "" -> {
-                    // Check if it's an error response
                     val error = json.optString("error", "")
                     if (error.isNotEmpty()) {
                         Log.w(TAG, "Backend error: $error")
                     } else {
-                        // Legacy/unknown format — broadcast raw payload
                         val intent = Intent("com.friday.node.ACTION_RECEIVED").apply {
+                            setPackage(ctx.packageName)
                             putExtra("action_payload", text)
                         }
                         ctx.sendBroadcast(intent)
@@ -300,8 +348,8 @@ class WebSocketManager private constructor() {
                 }
 
                 else -> {
-                    Log.d(TAG, "Unhandled message type: $type")
                     val intent = Intent("com.friday.node.ACTION_RECEIVED").apply {
+                        setPackage(ctx.packageName)
                         putExtra("action_payload", text)
                     }
                     ctx.sendBroadcast(intent)
@@ -309,26 +357,10 @@ class WebSocketManager private constructor() {
             }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to parse backend message: ${e.message}")
-            // Fallback: broadcast raw payload
-            val intent = Intent("com.friday.node.ACTION_RECEIVED").apply {
-                putExtra("action_payload", text)
-            }
-            ctx.sendBroadcast(intent)
         }
     }
 
-    /**
-     * Send RLHF feedback to the backend for a specific action card.
-     *
-     * @param actionId  The action_id from the FRIDAY_CARD
-     * @param reaction  One of: "helpful", "dismissed", "ignored"
-     */
     fun sendFeedback(actionId: String, reaction: String) {
-        if (!isConnected || webSocket == null) {
-            Log.w(TAG, "Cannot send feedback: not connected to hub")
-            return
-        }
-
         val feedbackPayload = JSONObject().apply {
             put("type", "feedback")
             put("action_id", actionId)
@@ -336,42 +368,59 @@ class WebSocketManager private constructor() {
             put("timestamp", System.currentTimeMillis())
         }
 
-        val sent = webSocket?.send(feedbackPayload.toString()) == true
-        if (sent) {
+        if (isConnected && webSocket?.send(feedbackPayload.toString()) == true) {
             Log.i(TAG, "RLHF feedback sent: action=$actionId, reaction=$reaction")
-        } else {
-            Log.e(TAG, "Failed to send RLHF feedback for action: $actionId")
+            return
+        }
+
+        // Queue offline feedback so it flushes on reconnect instead of dropping
+        val ctx = context ?: return
+        wsScope.launch {
+            try {
+                val db = RoomDatabase.getInstance(ctx)
+                val msgId = "fb_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
+                db.insertEvent(EventEntity(msgId, "feedback", feedbackPayload.toString(), System.currentTimeMillis()))
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to cache offline feedback: ${e.message}")
+            }
         }
     }
 
     fun sendEvent(jsonPayload: String) {
         val ctx = context
+        val signedPayload = try {
+            val obj = JSONObject(jsonPayload)
+            CryptoUtils.signPayload(obj, ctx).toString()
+        } catch (_: Exception) {
+            jsonPayload
+        }
+
         if (isConnected && webSocket != null) {
-            val success = webSocket?.send(jsonPayload) == true
+            val success = webSocket?.send(signedPayload) == true
             if (success) {
-                Log.d(TAG, "Event streamed successfully to Hub.")
                 return
             }
         }
-        
-        // If send fails or we are not connected, buffer the event locally
+
         if (ctx != null) {
-            Log.w(TAG, "Hub unreachable. Caching event locally to Room/SQLite database.")
-            CoroutineScope(Dispatchers.IO).launch {
+            wsScope.launch {
                 try {
                     val json = JSONObject(jsonPayload)
-                    val messageId = json.optString("message_id", "msg_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}")
-                    val type = json.optString("type", "unknown")
+                    val meta = json.optJSONObject("metadata")
+                    val rawMessageId = meta?.optString("message_id", "")
+                        ?.ifEmpty { json.optString("message_id", "") }
+                    val messageId = if (!rawMessageId.isNullOrBlank()) {
+                        rawMessageId
+                    } else {
+                        "msg_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
+                    }
+                    val type = json.optString("type", "")
+                        .ifEmpty { if (json.has("sensor_data")) "context_object" else "unknown" }
                     val timestamp = json.optLong("timestamp", System.currentTimeMillis())
-                    
-                    val db = RoomDatabase.getInstance(ctx)
-                    val event = EventEntity(messageId, type, jsonPayload, timestamp)
-                    db.insertEvent(event)
 
-                    // ── Local Fallback Intelligence ──
-                    // If the payload is a full ContextObject (has sensor_data),
-                    // run the local inference engine and surface the result as
-                    // a FRIDAY_CARD so the UI stays responsive in offline mode.
+                    val db = RoomDatabase.getInstance(ctx)
+                    db.insertEvent(EventEntity(messageId, type, jsonPayload, timestamp))
+
                     if (json.has("sensor_data")) {
                         handleOfflineFallbackInference(ctx, json)
                     }
@@ -379,88 +428,136 @@ class WebSocketManager private constructor() {
                     Log.e(TAG, "Error caching event locally: ${e.message}")
                 }
             }
-        } else {
-            Log.e(TAG, "Context not initialized in WebSocketManager, cannot cache event!")
         }
     }
 
-    /**
-     * Invokes the local fallback engine when the hub is unreachable.
-     *
-     * Runs Phi-3 Mini INT4 via ONNX Runtime if the model is loaded,
-     * otherwise falls back to rule-based heuristics. The result is
-     * broadcast as a FRIDAY_CARD so the UI overlay renders coaching
-     * in degraded mode.
-     */
     private suspend fun handleOfflineFallbackInference(ctx: Context, contextPayload: JSONObject) {
+        val now = System.currentTimeMillis()
+        if (now - lastOfflineCardTimeMs < OFFLINE_CARD_COOLDOWN_MS) {
+            return
+        }
         try {
-            val result = LocalFallbackEngine.processOfflineContext(contextPayload)
+            val result = LocalFallbackEngine.processOfflineContext(contextPayload, ctx)
+            lastOfflineCardTimeMs = now
 
             val cardPayload = JSONObject().apply {
                 put("type", "FRIDAY_CARD")
-                put("action_id", "act_offline_${System.currentTimeMillis()}")
+                put("action_id", "act_offline_$now")
                 put("message", result.message)
                 put("agent", result.agent)
                 put("score", result.stressScore ?: 50)
                 put("condition", "offline_fallback")
                 put("tier", result.tier)
-                put("timestamp", System.currentTimeMillis())
+                put("timestamp", now)
             }
 
             val intent = Intent("com.friday.node.ACTION_RECEIVED").apply {
+                setPackage(ctx.packageName)
                 putExtra("action_payload", cardPayload.toString())
                 putExtra("action_id", cardPayload.getString("action_id"))
                 putExtra("suggested_action", result.message)
                 putExtra("agent", result.agent)
             }
             ctx.sendBroadcast(intent)
-
-            Log.i(TAG, "Offline fallback [${result.tier}/${result.agent}]: ${result.message.take(80)}")
         } catch (e: Exception) {
             Log.e(TAG, "Offline fallback inference failed: ${e.message}")
         }
     }
 
+    /** Uploads labelled samples the hub has not ACKed yet; unACKed ones are re-sent on the next sync. */
+    fun syncMlSamples() {
+        val ctx = context ?: return
+        if (!isConnected) return
+        wsScope.launch {
+            try {
+                val repo = RoomDatabase.getInstance(ctx).mlRepository
+                val spec = com.friday.node.ml.ModelSpec.default()
+                val (w, b) = com.friday.node.ml.ModelStore.get(ctx).activeWeights()
+                val samples = JSONArray()
+                repo.unuploaded(200).forEach { s ->
+                    samples.put(JSONObject().apply {
+                        put("id", s.id); put("ts", s.ts)
+                        put("features", JSONArray(s.features.toList())); put("present", JSONArray(s.present.toList()))
+                        put("p", s.p); put("label", s.label); put("label_source", s.labelSource)
+                    })
+                }
+                val msg = JSONObject().apply {
+                    put("type", "ML_SAMPLES_SYNC")
+                    put("device_id", Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ANDROID_ID) ?: "android_node")
+                    put("spec_version", spec.specVersion)
+                    put("current_model", JSONObject().apply {
+                        put("version", repo.activeModel()?.version ?: "default")
+                        put("weights", JSONArray(w.toList())); put("bias", b)
+                    })
+                    put("samples", samples)
+                }
+                webSocket?.send(CryptoUtils.signPayload(msg, ctx).toString())
+            } catch (e: Exception) {
+                Log.e(TAG, "ML sample sync failed: ${e.message}")
+            }
+        }
+    }
+
     private fun flushLocalCache() {
         val ctx = context ?: return
-        CoroutineScope(Dispatchers.IO).launch {
-            val db = RoomDatabase.getInstance(ctx)
-            val cachedEvents = db.getAllEvents()
-            if (cachedEvents.isNotEmpty()) {
-                Log.i(TAG, "Reconnection established. Flushing ${cachedEvents.size} buffered events to Hub...")
-                val successIds = mutableListOf<String>()
-                for (event in cachedEvents) {
-                    // Try to send each cached event
-                    val payloadObj = JSONObject(event.payload).apply {
-                        put("is_offline_replay", true) // Mark as a replayed offline event
+        wsScope.launch {
+            flushMutex.withLock {
+                try {
+                    val db = RoomDatabase.getInstance(ctx)
+                    val cachedEvents = db.getAllEvents()
+                    if (cachedEvents.isEmpty()) return@withLock
+
+                    Log.i(TAG, "Flushing ${cachedEvents.size} buffered events to Hub...")
+                    val removeIds = mutableListOf<String>()
+                    for (event in cachedEvents) {
+                        if (event.payload.isBlank()) {
+                            removeIds.add(event.messageId)
+                            continue
+                        }
+                        val payloadObj = try {
+                            val raw = JSONObject(event.payload).apply {
+                                if (event.type != "feedback") {
+                                    put("is_offline_replay", true)
+                                }
+                            }
+                            CryptoUtils.signPayload(raw, ctx)
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Dropping corrupt cached event ${event.messageId}: ${e.message}")
+                            removeIds.add(event.messageId)
+                            continue
+                        }
+
+                        val sent = webSocket?.send(payloadObj.toString()) == true
+                        if (sent) {
+                            removeIds.add(event.messageId)
+                        } else {
+                            break
+                        }
                     }
-                    val sent = webSocket?.send(payloadObj.toString()) == true
-                    if (sent) {
-                        successIds.add(event.messageId)
-                    } else {
-                        // Stop if we hit a failure mid-flush
-                        break
+                    if (removeIds.isNotEmpty()) {
+                        db.deleteEvents(removeIds)
+                        Log.i(TAG, "Flushed/cleaned ${removeIds.size} events from local database.")
                     }
-                }
-                if (successIds.isNotEmpty()) {
-                    db.deleteEvents(successIds)
-                    Log.i(TAG, "Successfully flushed and removed ${successIds.size} events from local database.")
+                } catch (e: Exception) {
+                    Log.e(TAG, "Failed to flush local cache: ${e.message}")
                 }
             }
         }
     }
 
-    fun disconnect() {
+    private fun disconnectInternal(broadcastDisconnected: Boolean) {
         val ws = webSocket
         webSocket = null
-        ws?.close(1000, "Service stopping")
+        activeConnectionId = null
         serverUrl = null
         isConnected = false
-        activeConnectionId = null
-        context?.sendBroadcast(Intent("com.friday.node.CONNECTION_STATE_CHANGED").apply {
-            putExtra("is_connected", false)
-        })
-        onConnectionStateChanged?.invoke(false)
+        ws?.close(1000, "Service stopping")
+        if (broadcastDisconnected) {
+            broadcastConnChange(false)
+        }
     }
 
+    fun disconnect() {
+        disconnectInternal(broadcastDisconnected = true)
+    }
 }

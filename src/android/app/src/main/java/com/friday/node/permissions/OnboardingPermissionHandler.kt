@@ -26,47 +26,38 @@ class OnboardingPermissionHandler(private val activity: Activity) {
      * Request permissions for enabled modules
      */
     fun requestPermissionsForModules(modules: List<SensorModule>) {
-        val enabledModules = modules.filter { it.isEnabled }
-        
-        if (enabledModules.isEmpty()) {
-            Log.d(TAG, "No modules enabled - no permissions to request")
-            return
-        }
-        
+        val enabledModules = modules.filter { it.isEnabled }.ifEmpty { modules }
         val permissionsToRequest = mutableListOf<String>()
-        
+        var pendingSettingsPermission: String? = null
+
         enabledModules.forEach { module ->
             val permission = getPermissionForModule(module)
-            if (permission != null) {
-                // If it's a runtime permission, check and add to requests
+            if (permission != null && !hasPermission(permission)) {
                 if (isRuntimePermission(permission)) {
-                    if (!hasPermission(permission)) {
-                        permissionsToRequest.add(permission)
-                        Log.d(TAG, "Will request runtime permission: $permission for ${module.title}")
-                    }
-                } else {
-                    // For system settings permissions (accessibility/notification listener), 
-                    // we launch their respective settings screens.
-                    launchSettingsScreenForPermission(permission)
+                    permissionsToRequest.add(permission)
+                } else if (pendingSettingsPermission == null) {
+                    // Launch at most one Settings screen per tap instead of stacking multiple Settings activities.
+                    pendingSettingsPermission = permission
                 }
             }
         }
-        
-        // Also request POST_NOTIFICATIONS defensively on Android 13+
+
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
             if (!hasPermission(Manifest.permission.POST_NOTIFICATIONS)) {
                 permissionsToRequest.add(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
-        
+
         if (permissionsToRequest.isNotEmpty()) {
-            Log.d(TAG, "Requesting ${permissionsToRequest.size} runtime permissions")
             ActivityCompat.requestPermissions(
                 activity,
                 permissionsToRequest.toTypedArray(),
                 REQUEST_CODE
             )
+            return
         }
+
+        pendingSettingsPermission?.let { launchSettingsScreenForPermission(it) }
     }
     
     /**
@@ -135,8 +126,18 @@ class OnboardingPermissionHandler(private val activity: Activity) {
                 isAccessibilityServiceEnabled(activity, com.friday.node.service.FRIDAYAccessibilityService::class.java)
             }
             Manifest.permission.BIND_NOTIFICATION_LISTENER_SERVICE -> {
+                val expected = android.content.ComponentName(
+                    activity,
+                    com.friday.node.service.FRIDAYNotificationListener::class.java
+                )
                 val enabledListeners = Settings.Secure.getString(activity.contentResolver, "enabled_notification_listeners")
-                enabledListeners != null && enabledListeners.contains(activity.packageName)
+                    ?: return false
+                val splitter = TextUtils.SimpleStringSplitter(':').apply { setString(enabledListeners) }
+                while (splitter.hasNext()) {
+                    val component = android.content.ComponentName.unflattenFromString(splitter.next())
+                    if (component != null && component == expected) return true
+                }
+                false
             }
             else -> {
                 ContextCompat.checkSelfPermission(
