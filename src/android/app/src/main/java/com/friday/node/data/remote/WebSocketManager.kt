@@ -34,6 +34,9 @@ class WebSocketManager private constructor() {
     private val TAG = "FRIDAY_WebSocketManager"
     private val wsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val flushMutex = Mutex()
+    // One sync at a time, so a reset can never be overtaken by an older in-flight sync.
+    private val syncMutex = Mutex()
+    @Volatile private var flushedThisConnection = false
     private val client = OkHttpClient.Builder()
         .readTimeout(10, TimeUnit.SECONDS)
         .writeTimeout(10, TimeUnit.SECONDS)
@@ -142,8 +145,9 @@ class WebSocketManager private constructor() {
                 isConnected = true
                 this@WebSocketManager.webSocket = webSocket
                 broadcastConnChange(true)
-                flushLocalCache()
-                syncMlSamples()
+                // Flush/sync wait for LAPTOP_STATUS: it carries the hub clock, so cached frames are not
+                // signed with a skewed sig_ts, rejected, and then deleted as if delivered.
+                flushedThisConnection = false
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
@@ -190,6 +194,16 @@ class WebSocketManager private constructor() {
         try {
             val json = JSONObject(text)
             val type = json.optString("type", "")
+
+            if (type == "LAPTOP_STATUS") {
+                val hubTs = json.optLong("timestamp", 0L)
+                if (hubTs > 0) CryptoUtils.updateHubClock(hubTs, System.currentTimeMillis())
+                if (!flushedThisConnection) {
+                    flushedThisConnection = true
+                    flushLocalCache()
+                    syncMlSamples()
+                }
+            }
 
             when (type) {
                 "ML_SAMPLES_ACK" -> {
@@ -480,35 +494,37 @@ class WebSocketManager private constructor() {
         val ctx = context ?: return
         if (!isConnected) return
         wsScope.launch {
-            try {
-                if (prefs(ctx).getBoolean(PREF_ML_RESET_PENDING, false)) {
-                    val reset = JSONObject().put("type", "ML_RESET").put("device_id", deviceId(ctx))
-                    webSocket?.send(CryptoUtils.signPayload(reset, ctx).toString())
+            syncMutex.withLock {
+                try {
+                    if (prefs(ctx).getBoolean(PREF_ML_RESET_PENDING, false)) {
+                        val reset = JSONObject().put("type", "ML_RESET").put("device_id", deviceId(ctx))
+                        webSocket?.send(CryptoUtils.signPayload(reset, ctx).toString())
+                    }
+                    val repo = RoomDatabase.getInstance(ctx).mlRepository
+                    val spec = com.friday.node.ml.ModelSpec.default()
+                    val (w, b) = com.friday.node.ml.ModelStore.get(ctx).activeWeights()
+                    val samples = JSONArray()
+                    repo.unuploaded(200).forEach { s ->
+                        samples.put(JSONObject().apply {
+                            put("id", s.id); put("ts", s.ts)
+                            put("features", JSONArray(s.features.toList())); put("present", JSONArray(s.present.toList()))
+                            put("p", s.p); put("label", s.label); put("label_source", s.labelSource)
+                        })
+                    }
+                    val msg = JSONObject().apply {
+                        put("type", "ML_SAMPLES_SYNC")
+                        put("device_id", deviceId(ctx))
+                        put("spec_version", spec.specVersion)
+                        put("current_model", JSONObject().apply {
+                            put("version", repo.activeModel()?.version ?: "default")
+                            put("weights", JSONArray(w.toList())); put("bias", b)
+                        })
+                        put("samples", samples)
+                    }
+                    webSocket?.send(CryptoUtils.signPayload(msg, ctx).toString())
+                } catch (e: Exception) {
+                    Log.e(TAG, "ML sample sync failed: ${e.message}")
                 }
-                val repo = RoomDatabase.getInstance(ctx).mlRepository
-                val spec = com.friday.node.ml.ModelSpec.default()
-                val (w, b) = com.friday.node.ml.ModelStore.get(ctx).activeWeights()
-                val samples = JSONArray()
-                repo.unuploaded(200).forEach { s ->
-                    samples.put(JSONObject().apply {
-                        put("id", s.id); put("ts", s.ts)
-                        put("features", JSONArray(s.features.toList())); put("present", JSONArray(s.present.toList()))
-                        put("p", s.p); put("label", s.label); put("label_source", s.labelSource)
-                    })
-                }
-                val msg = JSONObject().apply {
-                    put("type", "ML_SAMPLES_SYNC")
-                    put("device_id", deviceId(ctx))
-                    put("spec_version", spec.specVersion)
-                    put("current_model", JSONObject().apply {
-                        put("version", repo.activeModel()?.version ?: "default")
-                        put("weights", JSONArray(w.toList())); put("bias", b)
-                    })
-                    put("samples", samples)
-                }
-                webSocket?.send(CryptoUtils.signPayload(msg, ctx).toString())
-            } catch (e: Exception) {
-                Log.e(TAG, "ML sample sync failed: ${e.message}")
             }
         }
     }

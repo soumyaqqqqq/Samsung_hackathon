@@ -300,25 +300,11 @@ class HubSyncTests(unittest.TestCase):
                 ws.send_json(self._sync(self._samples(201)))
                 self._until(ws, "batch_too_large")
 
-    def test_assessment_uses_same_model(self):
-        case = json.loads((Path(__file__).resolve().parents[2] / "shared" / "ml_parity_cases.json").read_text())[0]
-        exp = case["expected"]
-        flow = assess(FeatureInput(**{**case["input"], "baselines": {k: tuple(v) for k, v in case["input"]["baselines"].items()}}), SPEC)["flow"]
-        n_min = min(v[2] for v in case["input"]["baselines"].values()) if len(case["input"]["baselines"]) == 3 else 0
+    def test_no_hub_stress_assessment(self):
+        # The phone shows its own live score; the hub no longer sends a duplicate one.
         with self._client() as client:
             with client.websocket_connect("/ws/android") as ws:
-                ws.send_json(self._context({"stress_score": exp["score"], "ml_features": exp["features"],
-                                            "ml_present": exp["present"], "ml_flow": flow, "ml_min_samples": n_min}))
-                a, _ = self._until(ws, "STRESS_ASSESSMENT")
-        self.assertEqual(a["score"], exp["score"])
-        self.assertEqual(a["band"], exp["band"])
-        self.assertEqual(a["confidence"], exp["confidence"])
-        self.assertEqual(a["source"], "hub")
-
-    def test_old_phone_no_assessment(self):
-        with self._client() as client:
-            with client.websocket_connect("/ws/android") as ws:
-                ws.send_json(self._context({"stress_score": 10}))
+                ws.send_json(self._context({"stress_score": 10, "ml_features": [0.1] * 14, "ml_present": [True] * 14}))
                 ws.send_json(self._sync([]))
                 _, seen = self._until(ws, "ML_SAMPLES_ACK")
         self.assertNotIn("STRESS_ASSESSMENT", seen)
@@ -373,7 +359,7 @@ class HubSyncTests(unittest.TestCase):
         import hmac as hmac_mod
         import time as time_mod
 
-        body = {**msg, "sig_ts": int(time_mod.time()) if sig_ts is None else sig_ts}
+        body = dict(msg) if sig_ts == "omit" else {**msg, "sig_ts": int(time_mod.time()) if sig_ts is None else sig_ts}
         canonical = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
         sig = hmac_mod.new(self.settings.HMAC_SECRET.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
         return {**body, "hmac_signature": sig}
@@ -409,20 +395,63 @@ class HubSyncTests(unittest.TestCase):
             self.assertEqual(store.labelled_samples(main_mod.db, "d1"), [])
             self.assertEqual(store.latest_weights(main_mod.db, "d1", SPEC)[2], "default")
 
-    def test_hub_ml_messages_are_signed(self):
+    def test_model_update_is_signed(self):
         import hashlib
         import hmac as hmac_mod
 
-        case = json.loads((Path(__file__).resolve().parents[2] / "shared" / "ml_parity_cases.json").read_text())[0]
-        exp = case["expected"]
         with self._client() as client:
             with client.websocket_connect("/ws/android") as ws:
-                ws.send_json(self._context({"stress_score": 1, "ml_features": exp["features"],
-                                            "ml_present": exp["present"], "ml_flow": False, "ml_min_samples": 0}))
-                a, _ = self._until(ws, "STRESS_ASSESSMENT")
-        sig = a.pop("hmac_signature")
-        canonical = json.dumps(a, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                msg = self._sync(self._samples(25))
+                msg["device_id"] = "dé"  # non-ASCII must sign the same way the phone verifies (raw UTF-8)
+                ws.send_json(msg)
+                upd, _ = self._until(ws, "MODEL_UPDATE")
+        sig = upd.pop("hmac_signature")
+        canonical = json.dumps(upd, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         self.assertEqual(sig, hmac_mod.new(self.settings.HMAC_SECRET.encode("utf-8"), canonical, hashlib.sha256).hexdigest())
+
+    def test_replayed_frame_rejected(self):
+        self.settings.ENFORCE_HMAC = True
+        frame = self._signed(self._sync([]))
+        with self._client() as client:
+            with client.websocket_connect("/ws/android") as ws:
+                ws.send_json(frame)
+                self._until(ws, "ML_SAMPLES_ACK")
+            with client.websocket_connect("/ws/android") as ws:
+                ws.send_json(frame)
+                self._until(ws, "HMAC signature replayed")
+
+    def test_bad_sig_ts_rejected(self):
+        import time as time_mod
+
+        self.settings.ENFORCE_HMAC = True
+        now = int(time_mod.time())
+        with self._client() as client:
+            with client.websocket_connect("/ws/android") as ws:
+                for bad in (now + 300, float(now), True):
+                    ws.send_json(self._signed(self._sync([]), sig_ts=bad))
+                    self._until(ws, "HMAC signature expired")
+                ws.send_json(self._signed(self._sync([]), sig_ts="omit"))
+                self._until(ws, "HMAC signature expired")
+
+    def test_ml_reset_signed(self):
+        import main as main_mod
+        from ml import store
+
+        self.settings.ENFORCE_HMAC = True
+        with self._client() as client:
+            with client.websocket_connect("/ws/android") as ws:
+                ws.send_json(self._signed(self._sync(self._samples(2))))
+                self._until(ws, "ML_SAMPLES_ACK")
+                ws.send_json(self._signed({"type": "ML_RESET", "device_id": "d1"}))
+                self._until(ws, "ML_RESET_ACK")
+            self.assertEqual(store.labelled_samples(main_mod.db, "d1"), [])
+
+    def test_ml_reset_without_device_not_acked(self):
+        with self._client() as client:
+            with client.websocket_connect("/ws/android") as ws:
+                ws.send_json({"type": "ML_RESET"})
+                _, seen = self._until(ws, "ml_reset_failed")
+        self.assertNotIn("ML_RESET_ACK", seen)
 
     def test_delete_my_data_wipes_ml(self):
         import main as main_mod

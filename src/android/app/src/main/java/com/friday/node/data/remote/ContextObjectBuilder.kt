@@ -11,7 +11,6 @@ import android.util.Log
 import com.friday.node.utils.BatteryOptimizer
 import com.friday.node.utils.LocalFallbackEngine
 import com.friday.node.ml.StressBands
-import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -235,13 +234,6 @@ class ContextObjectBuilder(private val context: Context) {
                 put("confidence", offlineResult.confidence)
                 put("stress_band", offlineResult.band)
                 put("score_source", "device")
-                offlineResult.assessment?.let { a ->
-                    // The hub scores these same features with the same model (it has no baselines of its own).
-                    put("ml_features", JSONArray(a.features.values.toList()))
-                    put("ml_present", JSONArray(a.features.present.toList()))
-                    put("ml_flow", a.flow)
-                    put("ml_min_samples", a.minSamples)
-                }
                 put("emotion_label", emotionLabel)
             })
 

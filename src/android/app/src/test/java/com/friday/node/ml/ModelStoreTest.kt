@@ -143,4 +143,13 @@ class ModelStoreTest {
         store.reset()
         assertTrue(repo.labelledSamples().isEmpty())
     }
+
+    @Test
+    fun ignoresReplayedActiveVersion() {
+        val repo = InMemoryMlRepository()
+        labelled(repo, (0 until 6).map { "h$it" }, 100)
+        val store = ModelStore(repo, spec)
+        assertEquals(AcceptResult.ACCEPTED, store.considerHubUpdate(update(6.0, -3.0, (0 until 6).map { "h$it" }, until = 1000), 0))
+        assertEquals(AcceptResult.REJECTED_DUPLICATE, store.considerHubUpdate(update(6.0, -3.0, (0 until 6).map { "h$it" }, until = 1000), 0))
+    }
 }
