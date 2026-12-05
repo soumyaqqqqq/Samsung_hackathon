@@ -1,5 +1,6 @@
 package com.friday.node.service
 
+import com.friday.node.ml.StressBands
 import android.app.*
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -38,19 +39,22 @@ class FRIDAYForegroundService : Service() {
     // Rolling window of the last 9 stress score evaluations
     private val stressHistory = mutableListOf<Int>()
 
-    // Cached last notification for stress level layout
+    // Cached last notification package only (no notification text on lock screen)
     private var lastInterceptedPkg: String? = null
-    private var lastInterceptedTitle: String? = null
-    private var lastInterceptedContent: String? = null
 
     private var lastNotificationUpdateTime = 0L
     private var lastReportedStressCategory = ""
+    @Volatile
+    private var isServiceStarted = false
+    @Volatile
+    private var lastDiscoveryRestartMs = 0L
 
-    // Broadcast receiver to feed sensor events into the ContextObjectBuilder
     private val sensorFeedReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val builder = contextBuilder ?: return
             when (intent?.action) {
+                Intent.ACTION_SCREEN_ON -> builder.onScreenStateChanged(true)
+                Intent.ACTION_SCREEN_OFF -> builder.onScreenStateChanged(false)
                 "com.friday.node.APP_SWITCH_DETECTED" -> {
                     val pkg = intent.getStringExtra("package_name") ?: "unknown"
                     builder.recordAppSwitch(pkg)
@@ -64,24 +68,37 @@ class FRIDAYForegroundService : Service() {
                 "com.friday.node.NOTIFICATION_INTERCEPTED" -> {
                     builder.recordNotification()
                     val pkg = intent.getStringExtra("package_name")
-                    val title = intent.getStringExtra("title")
-                    val content = intent.getStringExtra("content")
-                    if (pkg != null && title != null && content != null) {
+                    if (pkg != null) {
                         lastInterceptedPkg = pkg
-                        lastInterceptedTitle = title
-                        lastInterceptedContent = content
                     }
                     updateNotificationLayout()
                 }
+                "com.friday.node.LIVE_NOTIF_SIGNAL" -> {
+                    val pkg = intent.getStringExtra("EXTRA_PACKAGE_ID") ?: ""
+                    val category = intent.getStringExtra("EXTRA_CATEGORY") ?: "general"
+                    val ts = intent.getDoubleExtra("EXTRA_TIMESTAMP", 0.0)
+                    lastInterceptedPkg = pkg
+                    transmitLiveTelemetryFrame(pkg, category, ts)
+                }
+                "com.friday.node.PROCESS_INACTIVITY_BATCH" -> {
+                    val batchSize = intent.getIntExtra("EXTRA_BATCH_SIZE", 0)
+                    val summaryText = intent.getStringExtra("EXTRA_BATCH_SUMMARY_TEXT") ?: ""
+                    val text = if (summaryText.isNotBlank()) {
+                        "While you were away, you missed $batchSize updates: $summaryText."
+                    } else {
+                        "You missed $batchSize notifications while away."
+                    }
+                    triggerSystemDigestAlert(text)
+                }
                 "com.friday.node.BATTERY_MODE_CHANGED" -> {
-                    Log.i(TAG, "Battery mode changed to ${BatteryOptimizer.getCurrentMode()}. Adjusting push loop and notification cadence.")
                     startContextPushLoop()
                     updateNotificationLayout(force = true)
                 }
                 "com.friday.node.CONNECTION_STATE_CHANGED" -> {
                     val isConnected = intent.getBooleanExtra("is_connected", false)
-                    if (!isConnected) {
-                        Log.i(TAG, "Connection lost/disconnected. Restarting network discovery...")
+                    val now = System.currentTimeMillis()
+                    if (!isConnected && (now - lastDiscoveryRestartMs >= 30_000L)) {
+                        lastDiscoveryRestartMs = now
                         discoveryManager.startSearching()
                     }
                 }
@@ -95,8 +112,6 @@ class FRIDAYForegroundService : Service() {
     private fun updateNotificationLayout(force: Boolean = false) {
         val now = System.currentTimeMillis()
         val currentMode = BatteryOptimizer.getCurrentMode()
-
-        // Debounce intervals to protect CPU and avoid SystemUI remote view flood
         val minIntervalMs = when (currentMode) {
             BatteryOptimizer.RuntimeMode.GHOST -> 60_000L
             BatteryOptimizer.RuntimeMode.AWARE -> 45_000L
@@ -110,26 +125,28 @@ class FRIDAYForegroundService : Service() {
         } else 0L
         val notifications = builder?.notificationCount ?: 0
 
-        val result = LocalFallbackEngine.evaluateOfflineContext(appSwitches, typingDelay, notifications, context = this)
-        val currentCategory = result.cognitiveLoadStatus
-        val categoryShifted = (currentCategory != lastReportedStressCategory)
+        serviceScope.launch {
+            val result = LocalFallbackEngine.evaluateOfflineContext(
+                appSwitchesCount = appSwitches,
+                averageTypingCadenceMs = typingDelay,
+                notificationsPerMin = notifications,
+                context = this@FRIDAYForegroundService,
+                recordBaseline = false
+            )
+            val currentCategory = result.cognitiveLoadStatus
+            val categoryShifted = (currentCategory != lastReportedStressCategory)
 
-        if (!force && !categoryShifted && (now - lastNotificationUpdateTime < minIntervalMs)) {
-            return
-        }
+            if (!force && !categoryShifted && (now - lastNotificationUpdateTime < minIntervalMs)) {
+                return@launch
+            }
 
-        lastNotificationUpdateTime = now
-        lastReportedStressCategory = currentCategory
+            lastNotificationUpdateTime = now
+            lastReportedStressCategory = currentCategory
 
-        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        manager.notify(TRACKER_NOTIFICATION_ID, buildCustomStressNotification())
-    }
-
-    private val digestReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == "com.friday.node.INACTIVITY_DIGEST_RECEIVED") {
-                val summaryResult = intent.getStringExtra("summary") ?: ""
-                triggerSystemDigestAlert(summaryResult)
+            val notif = buildCustomStressNotification(result, appSwitches, typingDelay, notifications)
+            withContext(Dispatchers.Main) {
+                val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                manager.notify(TRACKER_NOTIFICATION_ID, notif)
             }
         }
     }
@@ -154,25 +171,21 @@ class FRIDAYForegroundService : Service() {
 
         // Register receiver to listen for sensor events from Accessibility and Notification services
         val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
             addAction("com.friday.node.APP_SWITCH_DETECTED")
             addAction("com.friday.node.TYPING_CADENCE_DETECTED")
             addAction("com.friday.node.NOTIFICATION_INTERCEPTED")
+            addAction("com.friday.node.LIVE_NOTIF_SIGNAL")
+            addAction("com.friday.node.PROCESS_INACTIVITY_BATCH")
             addAction("com.friday.node.BATTERY_MODE_CHANGED")
             addAction("com.friday.node.CONNECTION_STATE_CHANGED")
             addAction("com.friday.node.TRIGGER_CONTEXT_PUSH")
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(sensorFeedReceiver, filter, Context.RECEIVER_EXPORTED)
+            registerReceiver(sensorFeedReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
         } else {
             registerReceiver(sensorFeedReceiver, filter)
-        }
-
-        // Register receiver for inactivity digest responses from backend
-        val digestFilter = IntentFilter("com.friday.node.INACTIVITY_DIGEST_RECEIVED")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(digestReceiver, digestFilter, Context.RECEIVER_NOT_EXPORTED)
-        } else {
-            registerReceiver(digestReceiver, digestFilter)
         }
 
         // Register dynamic battery listener and evaluate hardware state
@@ -186,91 +199,46 @@ class FRIDAYForegroundService : Service() {
             Log.i(TAG, "Sensing Node started from onboarding completion. Loading active configuration.")
         }
 
-        val baseNotification = buildCustomStressNotification()
+        if (!isServiceStarted) {
+            isServiceStarted = true
+            val initialResult = LocalFallbackEngine.evaluateOfflineContext(0, 0L, 0, context = this, recordBaseline = false)
+            val baseNotification = buildCustomStressNotification(initialResult, 0, 0L, 0)
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(TRACKER_NOTIFICATION_ID, baseNotification, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        } else {
-            startForeground(TRACKER_NOTIFICATION_ID, baseNotification)
-        }
-
-        Log.i(TAG, "Starting automatic network discovery for FRIDAY Compute Hub...")
-        discoveryManager.startSearching()
-
-        val healthManager = HealthKitManager(this)
-        val configManager = OnboardingConfigManager(this)
-        if (configManager.isModuleEnabled("Location & Environment")) {
-            Log.i(TAG, "Location & Environment telemetry module enabled. Sampling health baseline.")
-            healthManager.sampleBiometricBaseline()
-        } else {
-            Log.i(TAG, "Location & Environment telemetry module disabled. Skipping baseline health sampling.")
-        }
-
-        // Start periodic context snapshot push (every 15 seconds)
-        startContextPushLoop()
-
-        // Handle specific notification actions from FRIDAYNotificationListener
-        intent?.let {
-            when (it.action) {
-                "ACTION_STREAM_LIVE_NOTIF" -> {
-                    val pkg = it.getStringExtra("EXTRA_PACKAGE_ID") ?: ""
-                    val title = it.getStringExtra("EXTRA_TITLE") ?: ""
-                    val content = it.getStringExtra("EXTRA_CONTENT") ?: ""
-                    val ts = it.getDoubleExtra("EXTRA_TIMESTAMP", 0.0)
-
-                    // 1. Refresh live tracking center panel updates
-                    updateLiveTrackerDisplay(pkg, title, content)
-
-                    // 2. Transmit across local network socket tunnel if link state is active
-                    transmitLiveTelemetryFrame(pkg, title, content, ts)
-                }
-                "ACTION_PROCESS_INACTIVITY_BATCH" -> {
-                    val rawMissedText = it.getStringExtra("EXTRA_BATCH_RAW_TEXT") ?: ""
-                    requestAIInactivitySummary(rawMissedText)
-                }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(TRACKER_NOTIFICATION_ID, baseNotification, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            } else {
+                startForeground(TRACKER_NOTIFICATION_ID, baseNotification)
             }
+            updateNotificationLayout(force = true)
+
+            Log.i(TAG, "Starting automatic network discovery for FRIDAY Compute Hub...")
+            lastDiscoveryRestartMs = System.currentTimeMillis()
+            discoveryManager.startSearching()
+
+            val healthManager = HealthKitManager(this, serviceScope)
+            val configManager = OnboardingConfigManager(this)
+            if (configManager.isModuleEnabled("Location & Environment")) {
+                healthManager.sampleBiometricBaseline()
+            }
+
+            startContextPushLoop()
         }
 
         return START_STICKY
     }
 
-    private fun transmitLiveTelemetryFrame(pkg: String, title: String, content: String, ts: Double) {
+    private fun transmitLiveTelemetryFrame(pkg: String, category: String, ts: Double) {
         val payload = JSONObject().apply {
             put("type", "LIVE_TRACKER_SIGNAL")
             put("package_id", pkg)
-            put("title", title)
-            put("content", content)
+            put("category", category)
             put("timestamp", ts)
         }
         WebSocketManager.getInstance().sendEvent(payload.toString())
     }
 
-    private fun requestAIInactivitySummary(rawMissedText: String) {
-        val payload = JSONObject().apply {
-            put("type", "BATCH_SUMMARY_REQUEST")
-            put("raw_payload", rawMissedText)
-        }
-        val dataString = payload.toString()
-
-        val isConnected = WebSocketManager.getInstance().isConnected()
-        if (isConnected) {
-            WebSocketManager.getInstance().sendEvent(dataString)
-        } else {
-            // Local fallback rule logic handles execution context on local machine boundaries
-            triggerSystemDigestAlert("Offline Summary Engine: You missed updates while away.")
-        }
-    }
-
-    private fun updateLiveTrackerDisplay(pkg: String, title: String, content: String) {
-        lastInterceptedPkg = pkg
-        lastInterceptedTitle = title
-        lastInterceptedContent = content
-        
-        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        manager.notify(TRACKER_NOTIFICATION_ID, buildCustomStressNotification())
-    }
-
     private fun triggerSystemDigestAlert(summaryText: String) {
+        if (!com.friday.node.utils.CrisisDetector.hasNotificationPermission(this)) return
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val alert = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("FRIDAY Away Digest")
@@ -278,20 +246,18 @@ class FRIDAYForegroundService : Service() {
             .setSmallIcon(android.R.drawable.ic_lock_idle_low_battery)
             .setStyle(NotificationCompat.BigTextStyle().bigText(summaryText))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setAutoCancel(true)
             .build()
         manager.notify(DIGEST_NOTIFICATION_ID, alert)
     }
 
-    private fun buildCustomStressNotification(): Notification {
-        val builder = contextBuilder
-        val appSwitches = builder?.appSwitchCount ?: 0
-        val typingDelay = if ((builder?.typingEventCount ?: 0) > 0) {
-            (builder?.totalTypingDelayMs ?: 0L) / (builder?.typingEventCount ?: 1)
-        } else 0L
-        val notifications = builder?.notificationCount ?: 0
-
-        val result = LocalFallbackEngine.evaluateOfflineContext(appSwitches, typingDelay, notifications, context = this)
+    private fun buildCustomStressNotification(
+        result: com.friday.node.utils.OfflineEvaluationResult,
+        appSwitches: Int,
+        typingDelay: Long,
+        notifications: Int
+    ): Notification {
         val stressScore = result.stressScore
         val statusString = when (result.cognitiveLoadStatus) {
             "CRITICAL_OVERLOAD" -> "Overload"
@@ -299,18 +265,12 @@ class FRIDAYForegroundService : Service() {
             else -> "Stable"
         }
 
-        // Update rolling stress history
         stressHistory.add(stressScore)
         if (stressHistory.size > 9) {
             stressHistory.removeAt(0)
         }
 
-        val recommendationText = if (lastInterceptedPkg != null && lastInterceptedTitle != null && lastInterceptedContent != null) {
-            val cleanPkg = lastInterceptedPkg?.substringAfterLast(".") ?: ""
-            "Latest Alert: [$cleanPkg] $lastInterceptedTitle: $lastInterceptedContent"
-        } else {
-            result.empatheticRecommendation
-        }
+        val recommendationText = result.empatheticRecommendation
 
         // Determine dynamic resources and colors depending on current stress level
         val pillBgRes: Int
@@ -318,12 +278,12 @@ class FRIDAYForegroundService : Service() {
         val scoreColorHex: String
 
         when {
-            stressScore >= 75 -> { // Critical Overload
+            stressScore >= StressBands.CRITICAL -> { // Critical Overload
                 pillBgRes = R.drawable.pill_status_critical
                 pillTextColorHex = "#721C24"
                 scoreColorHex = "#EF4444"
             }
-            stressScore >= 50 -> { // Elevated Stress
+            stressScore >= StressBands.ELEVATED -> { // Elevated Stress
                 pillBgRes = R.drawable.pill_status_elevated
                 pillTextColorHex = "#856404"
                 scoreColorHex = "#F59E0B"
@@ -336,8 +296,8 @@ class FRIDAYForegroundService : Service() {
         }
 
         val dynamicTitle = when {
-            stressScore >= 75 -> "FRIDAY: Overload Alert"
-            stressScore >= 50 -> "FRIDAY: Elevated Stress"
+            stressScore >= StressBands.CRITICAL -> "FRIDAY: Overload Alert"
+            stressScore >= StressBands.ELEVATED -> "FRIDAY: Elevated Stress"
             appSwitches > 12 -> "FRIDAY: High Switching"
             typingDelay > 2000L -> "FRIDAY: Typing Delay"
             notifications > 8 -> "FRIDAY: High Notification Load"
@@ -412,6 +372,7 @@ class FRIDAYForegroundService : Service() {
             .setCustomBigContentView(remoteViewsExpanded)
             .setStyle(NotificationCompat.DecoratedCustomViewStyle())
             .setContentIntent(pendingIntent)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .build()
@@ -439,12 +400,29 @@ class FRIDAYForegroundService : Service() {
 
                 try {
                     val contextObject = builder.buildAndReset()
+                    recordMlSample(builder.lastResult)
+                    sendBroadcast(Intent("com.friday.node.WINDOW_CLOSED").setPackage(packageName))
                     wsManager.sendEvent(contextObject.toString())
+                    wsManager.syncMlSamples()
                     Log.d(TAG, "Context snapshot pushed to hub.")
                 } catch (e: Exception) {
                     Log.e(TAG, "Failed to push context snapshot: ${e.message}")
                 }
             }
+        }
+    }
+
+    /** One training sample per closed window (spec: a window = one push interval). */
+    private fun recordMlSample(result: com.friday.node.utils.OfflineEvaluationResult?) {
+        val a = result?.assessment ?: return
+        try {
+            val repo = com.friday.node.data.local.RoomDatabase.getInstance(this).mlRepository
+            val now = System.currentTimeMillis()
+            repo.insertSample(com.friday.node.ml.MlSample(java.util.UUID.randomUUID().toString(), now,
+                a.features.values, a.features.present, a.p, null, null, false))
+            repo.prune(now)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to record ML sample: ${e.message}")
         }
     }
 
@@ -454,7 +432,7 @@ class FRIDAYForegroundService : Service() {
         if (!wsManager.isConnected()) return
         serviceScope.launch {
             try {
-                val contextObject = builder.buildAndReset()
+                val contextObject = builder.buildAndReset(recordBaseline = false)
                 wsManager.sendEvent(contextObject.toString())
                 Log.d(TAG, "Immediate context snapshot pushed to hub.")
             } catch (e: Exception) {
@@ -476,20 +454,18 @@ class FRIDAYForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        isServiceStarted = false
         contextPushJob?.cancel()
         serviceScope.cancel()
+        BatteryOptimizer.unregisterBatteryListener(this)
+        if (::discoveryManager.isInitialized) {
+            discoveryManager.destroy()
+        }
         try {
             unregisterReceiver(sensorFeedReceiver)
         } catch (e: Exception) {
             Log.w(TAG, "Sensor receiver already unregistered: ${e.message}")
         }
-        try {
-            unregisterReceiver(digestReceiver)
-        } catch (e: Exception) {
-            Log.w(TAG, "Digest receiver already unregistered: ${e.message}")
-        }
-        BatteryOptimizer.unregisterBatteryListener(this)
-        discoveryManager.stopSearching()
         WebSocketManager.getInstance().disconnect()
         LocalFallbackEngine.releaseEngine()
         super.onDestroy()

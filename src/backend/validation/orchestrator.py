@@ -1,16 +1,6 @@
 """
 FRIDAY - orchestrator.py
 Context interpretation, agent routing, response assembly.
-
-This is the "backend brain". It:
-  1. Reads the ContextObject payload.
-  2. Determines which condition applies (stress / notif overload / task / …).
-  3. Lazy-loads the required agent chain.
-  4. Runs agents in order, collecting intermediate results.
-  5. Builds a final scored response.
-  6. Delivers UICommand to any connected Laptop WebSocket.
-  7. Stores the decision in SQLite KPI log.
-  8. Handles RLHF feedback to adjust scoring weights.
 """
 
 from __future__ import annotations
@@ -18,19 +8,19 @@ from __future__ import annotations
 import asyncio
 import importlib
 import logging
-import time
 import uuid
 from typing import Any, Optional
 
 from config import (
     AGENT_REGISTRY,
+    APP_SWITCH_OVERLOAD,
+    NOTIF_OVERLOAD_THRESHOLD,
     ROUTING_RULES,
     BatteryMode,
-    NOTIF_OVERLOAD_THRESHOLD,
-    APP_SWITCH_OVERLOAD,
-    TYPO_RATE_THRESHOLD,
-    settings,
+    as_float,
+    as_int,
     scoring_weights,
+    settings,
 )
 
 logger = logging.getLogger("friday.orchestrator")
@@ -44,102 +34,105 @@ class Orchestrator:
         self.chroma = chroma
         self.laptop_connections = laptop_connections
 
-        # Lazy-loaded agent cache: name → agent instance
         self._agents: dict[str, Any] = {}
-
-        # Pending action map for RLHF: action_id → log_id
         self._pending_actions: dict[str, int] = {}
-
-        # Interaction counter per user for weight renormalisation
-        self._interaction_counter: dict[str, int] = {}
-
-        # Lock for thread-safe access to shared state
+        self._bg_tasks: set[asyncio.Task] = set()
         self._lock = asyncio.Lock()
 
-    # ──────────────────────────────────────────────────────────────────────────
-    # Public API
-    # ──────────────────────────────────────────────────────────────────────────
+    async def drain_background_tasks(self):
+        """Cancel pending memory-write tasks and clear pending actions (used by erase/shutdown)."""
+        tasks = list(self._bg_tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        async with self._lock:
+            self._pending_actions.clear()
+
+    def _target_laptops(self, session_id: str) -> list:
+        ws = self.laptop_connections.get(session_id)
+        if ws is not None:
+            return [ws]
+        return list(self.laptop_connections.values())
 
     async def process(self, ctx: dict) -> Optional[dict]:
-        """
-        Main entry point. Accepts a validated ContextObject dict.
-        Returns a response dict to send to Android (may be None if silenced).
-        """
-        session_id = ctx["metadata"]["session_id"]
-        user_id = ctx["metadata"].get("device_id", "unknown")
-        battery = ctx["sensor_data"].get("battery_level", 100)
+        """Accepts a validated ContextObject dict and returns an action card or None."""
+        meta = ctx.get("metadata") or {}
+        sensor = ctx.get("sensor_data") or {}
+        user_state = ctx.get("user_state") or {}
+
+        session_id = meta.get("session_id") or "unknown"
+        user_id = meta.get("device_id") or "unknown"
+        battery = as_int(sensor.get("battery_level"), 100)
         mode = BatteryMode.from_level(battery)
 
-        # Push real-time telemetry updates to laptop if connected
-        ws = self.laptop_connections.get(session_id)
-        if ws:
-            # 1. Interruption Shield (focus preservation)
-            stress_score = ctx.get("user_state", {}).get("stress_score", 0)
+        # Offline replays are only recorded, never re-orchestrated
+        if ctx.get("is_offline_replay"):
+            logger.info("Recorded offline replay snapshot for session %s", session_id)
+            return None
+
+        # Push real-time telemetry updates to connected laptop(s)
+        for ws in self._target_laptops(session_id):
+            stress_score = as_float(user_state.get("stress_score"), 0.0)
             try:
                 await ws.send_json(
                     {"type": "INTERRUPTION_SHIELD", "stress_score": stress_score}
                 )
-                logger.info(
-                    f"Pushed interruption shield (stress: {stress_score}) to laptop session: {session_id}"
-                )
-            except Exception as e:
-                logger.warning(f"Failed to push interruption shield: {e}")
+            except Exception as exc:
+                logger.warning("Failed to push interruption shield: %s", exc)
 
-            # 2. Media Handoff (if active media is present)
-            active_media = ctx.get("sensor_data", {}).get("active_media")
-            if active_media:
+            active_media = sensor.get("active_media")
+            if isinstance(active_media, dict) and active_media:
                 try:
                     await ws.send_json(
                         {"type": "MEDIA_HANDOFF", "active_media": active_media}
                     )
-                    logger.info(f"Pushed media handoff to laptop session: {session_id}")
-                except Exception as e:
-                    logger.warning(f"Failed to push media handoff: {e}")
+                except Exception as exc:
+                    logger.warning("Failed to push media handoff: %s", exc)
 
-            # 3. Page Handoff (if active page is present)
-            active_page = ctx.get("sensor_data", {}).get("active_page")
-            if active_page:
+            active_page = sensor.get("active_page")
+            if isinstance(active_page, dict) and active_page:
                 try:
                     await ws.send_json(
                         {"type": "PAGE_HANDOFF", "active_page": active_page}
                     )
-                    logger.info(f"Pushed page handoff to laptop session: {session_id}")
-                except Exception as e:
-                    logger.warning(f"Failed to push page handoff: {e}")
+                except Exception as exc:
+                    logger.warning("Failed to push page handoff: %s", exc)
 
         # Ghost mode: no inference, just log
         if mode == BatteryMode.GHOST:
-            logger.info(f"Ghost mode active (battery {battery}%) — skipping inference")
+            logger.info("Ghost mode active (battery %s%%) — skipping inference", battery)
             return None
 
-        # Determine condition → agent chain
         condition, agent_names = self._route(ctx)
-        logger.info(f"Condition: {condition} | Chain: {agent_names}")
+        logger.info("Condition: %s | Chain: %s", condition, agent_names)
 
-        # Run agents
-        agent_results = await self._run_chain(agent_names, ctx)
+        effective_ctx, agent_results = await self._run_chain(agent_names, ctx)
 
-        # Score the candidate response
-        score, response_text, agent_used = self._assemble(ctx, agent_results, condition)
+        score, response_text, agent_used = self._assemble(
+            effective_ctx, agent_results, condition
+        )
 
         logger.info(
-            f"Response score: {score:.1f} / 100 (threshold {settings.RESPONSE_SCORE_THRESHOLD})"
+            "Response score: %.1f / 100 (threshold %.1f)",
+            score,
+            settings.RESPONSE_SCORE_THRESHOLD,
         )
 
         if score < settings.RESPONSE_SCORE_THRESHOLD:
             logger.info("Score below threshold → SILENCE")
-            # Still log the silenced decision
-            self.db.log_kpi(
-                user_id=user_id,
-                stress_score=ctx["user_state"].get("stress_score", 0),
-                suggested_action="[SILENCED]",
-                response_score=score,
-                user_reaction=None,
-                agent_type=agent_used,
-            )
+            if self.db:
+                await asyncio.to_thread(
+                    self.db.log_kpi,
+                    user_id=user_id,
+                    stress_score=as_float(effective_ctx["user_state"].get("stress_score"), 0.0),
+                    suggested_action="[SILENCED]",
+                    response_score=score,
+                    user_reaction=None,
+                    agent_type=agent_used,
+                )
             return None
 
-        # Build action
         action_id = str(uuid.uuid4())
         response = {
             "type": "FRIDAY_CARD",
@@ -148,70 +141,57 @@ class Orchestrator:
             "condition": condition,
             "message": response_text,
             "agent": agent_used,
-            "timestamp": ctx["metadata"]["timestamp"],
+            "timestamp": meta.get("timestamp", 0),
             "laptop_active": len(self.laptop_connections) > 0,
         }
 
-        # Persist KPI log
-        log_id = self.db.log_kpi(
-            user_id=user_id,
-            stress_score=ctx["user_state"].get("stress_score", 0),
-            suggested_action=response_text,
-            response_score=score,
-            user_reaction=None,
-            agent_type=agent_used,
-        )
-        self._pending_actions[action_id] = log_id
+        if self.db:
+            log_id = await asyncio.to_thread(
+                self.db.log_kpi,
+                user_id=user_id,
+                stress_score=as_float(effective_ctx["user_state"].get("stress_score"), 0.0),
+                suggested_action=response_text,
+                response_score=score,
+                user_reaction=None,
+                agent_type=agent_used,
+            )
+            async with self._lock:
+                if len(self._pending_actions) >= 500:
+                    oldest_key = next(iter(self._pending_actions))
+                    self._pending_actions.pop(oldest_key, None)
+                self._pending_actions[action_id] = log_id
 
-        # Push to laptop if connected
-        await self._push_to_laptop(session_id, response, ctx)
+        await self._push_to_laptop(session_id, response)
 
-        # Store memory episode in ChromaDB (async, don't block response)
-        asyncio.create_task(self._store_memory(ctx, response_text, agent_used))
+        task = asyncio.create_task(self._store_memory(effective_ctx, response_text, agent_used))
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
 
         return response
 
     async def record_feedback(self, action_id: str, reaction: str):
-        """
-        Called when user responds to a FRIDAY card (helpful / dismissed / ignored).
-        Updates the KPI log and adjusts scoring weights (RLHF).
-        """
+        """Update KPI log and adjust scoring weights without inverting intrusiveness penalty."""
         async with self._lock:
             log_id = self._pending_actions.pop(action_id, None)
-            if log_id:
-                self.db.update_reaction(log_id=log_id, reaction=reaction)
+            if log_id and self.db:
+                await asyncio.to_thread(
+                    self.db.update_reaction, log_id=log_id, reaction=reaction
+                )
 
-            # Capture old weights for delta tracking
-            old_w = scoring_weights.as_dict()
-
-            # RLHF weight adjustment
             step = settings.RLHF_STEP
-            delta_str = ""
             if reaction == "helpful":
-                # Positive: reinforce emotional relevance and memory
                 scoring_weights.w_emotion += step * 0.5
                 scoring_weights.w_memory += step * 0.5
-                delta_str = f"+{step * 0.5} to w_emotion, +{step * 0.5} to w_memory"
             elif reaction == "dismissed":
-                scoring_weights.w_intrusive = max(0.01, scoring_weights.w_intrusive - step)
-                delta_str = f"-{step} to w_intrusive"
+                # Higher w_intrusive increases the weight on (100 - intrusiveness), penalizing loud cards
+                scoring_weights.w_intrusive = min(0.50, scoring_weights.w_intrusive + step)
+            elif reaction == "ignored":
+                scoring_weights.w_intrusive = min(0.50, scoring_weights.w_intrusive + step * 0.5)
 
-            # Renormalize immediately for immediate demonstration feedback
             scoring_weights.renormalize()
             new_w = scoring_weights.as_dict()
 
-        # Calculate actual normalized delta
-        normalized_deltas = {k: new_w[k] - old_w[k] for k in old_w}
-
-        # Detailed terminal logs for the Samsung ennovateX judges
-        print(f"\n================ [RLHF WEIGHTS UPDATE] ================", flush=True)
-        print(f"User Reaction: {reaction}", flush=True)
-        print(f"Adjustment Delta Applied: {delta_str}", flush=True)
-        print(f"Normalized Weight Changes: {normalized_deltas}", flush=True)
-        print(f"Resulting Renormalized Weights: {new_w}", flush=True)
-        print(f"=======================================================\n", flush=True)
-
-        logger.info(f"RLHF Feedback recorded: reaction={reaction}, new_weights={new_w}")
+        logger.info("RLHF Feedback recorded: reaction=%s, new_weights=%s", reaction, new_w)
 
     def agent_status(self) -> dict:
         """Return which agents are loaded."""
@@ -220,59 +200,58 @@ class Orchestrator:
             for name in AGENT_REGISTRY
         }
 
-    # ──────────────────────────────────────────────────────────────────────────
-    # Routing
-    # ──────────────────────────────────────────────────────────────────────────
-
     def _route(self, ctx: dict) -> tuple[str, list[str]]:
         """Determine the highest-priority matching condition and its agent chain."""
-        sensor = ctx.get("sensor_data", {})
-        state = ctx.get("user_state", {})
+        sensor = ctx.get("sensor_data") or {}
+        state = ctx.get("user_state") or {}
 
-        stress = state.get("stress_score", 0)
-        notif_count = sensor.get("notification_count", 0)
-        app_switches = sensor.get("app_switches", 0)
-        typo_rate = sensor.get("typo_rate", 0.0)
+        stress = as_float(state.get("stress_score"), 0.0)
+        notif_count = as_int(sensor.get("notification_count"), 0)
+        app_switches = as_int(sensor.get("app_switches"), 0)
         active_task = ctx.get("active_task")
+        location = sensor.get("location")
 
-        # Evaluate conditions
         flags: dict[str, bool] = {
-            "high_stress": stress >= 65,
-            "notification_overload": notif_count >= NOTIF_OVERLOAD_THRESHOLD
-            or app_switches >= APP_SWITCH_OVERLOAD
-            or typo_rate >= TYPO_RATE_THRESHOLD,
             "burnout_risk": stress >= 80 and app_switches >= 20,
+            "high_stress": stress >= 65 or bool(ctx.get("text_input")),
+            "notification_overload": (
+                notif_count >= NOTIF_OVERLOAD_THRESHOLD
+                or app_switches >= APP_SWITCH_OVERLOAD
+            ),
             "task_active": active_task is not None,
-            "context_shift": sensor.get("location") is not None,
+            "context_shift": bool(location and location != "unknown"),
             "default": True,
         }
 
-        # Pick highest-priority matching rule
         for rule in sorted(ROUTING_RULES, key=lambda r: r["priority"]):
             if flags.get(rule["condition"], False):
                 return rule["condition"], rule["agents"]
 
         return "default", ["emotion", "decision"]
 
-    # ──────────────────────────────────────────────────────────────────────────
-    # Agent chain execution
-    # ──────────────────────────────────────────────────────────────────────────
-
-    async def _run_chain(self, agent_names: list[str], ctx: dict) -> dict[str, Any]:
-        """Lazy-load and run each agent in the chain, collecting results."""
+    async def _run_chain(self, agent_names: list[str], ctx: dict) -> tuple[dict, dict[str, Any]]:
+        """Lazy-load and run each agent in the chain, updating effective_ctx mid-chain."""
         results: dict[str, Any] = {}
+        effective_ctx = ctx
         for name in agent_names:
             agent = self._load_agent(name)
             if agent is None:
-                logger.warning(f"Agent '{name}' could not be loaded — skipping")
+                logger.warning("Agent '%s' could not be loaded — skipping", name)
                 continue
             try:
-                result = await agent.run(ctx, results, self.db, self.chroma)
+                result = await agent.run(effective_ctx, results, self.db, self.chroma)
                 results[name] = result
+                if name == "emotion" and isinstance(result, dict) and "stress_score" in result:
+                    effective_state = dict(effective_ctx.get("user_state") or {})
+                    effective_state["stress_score"] = result["stress_score"]
+                    effective_state["emotion_label"] = result.get(
+                        "emotion_label", effective_state.get("emotion_label", "low")
+                    )
+                    effective_ctx = {**effective_ctx, "user_state": effective_state}
             except Exception as exc:
-                logger.exception(f"Agent '{name}' raised: {exc}")
+                logger.exception("Agent '%s' raised: %s", name, exc)
                 results[name] = {"error": str(exc)}
-        return results
+        return effective_ctx, results
 
     def _load_agent(self, name: str) -> Optional[Any]:
         """Lazy-load an agent by name from the registry."""
@@ -281,7 +260,7 @@ class Orchestrator:
 
         spec = AGENT_REGISTRY.get(name)
         if not spec:
-            logger.error(f"Unknown agent: {name}")
+            logger.error("Unknown agent: %s", name)
             return None
 
         try:
@@ -289,15 +268,11 @@ class Orchestrator:
             cls = getattr(module, spec["class"])
             instance = cls()
             self._agents[name] = instance
-            logger.info(f"Lazy-loaded agent: {name}")
+            logger.info("Lazy-loaded agent: %s", name)
             return instance
         except Exception as exc:
-            logger.exception(f"Failed to load agent '{name}': {exc}")
+            logger.exception("Failed to load agent '%s': %s", name, exc)
             return None
-
-    # ──────────────────────────────────────────────────────────────────────────
-    # Response assembly & scoring
-    # ──────────────────────────────────────────────────────────────────────────
 
     def _assemble(
         self,
@@ -305,16 +280,11 @@ class Orchestrator:
         results: dict[str, Any],
         condition: str,
     ) -> tuple[float, str, str]:
-        """
-        Score each candidate response and pick the best one.
-        Returns (score, response_text, agent_name).
-        """
-        # Gather candidate texts from decision agent (or fallback to emotion)
+        """Score each candidate response and pick the best one."""
         decision_result = results.get("decision", {})
         candidates = decision_result.get("candidates", [])
 
         if not candidates:
-            # Fallback: use emotion agent summary
             emotion_result = results.get("emotion", {})
             fallback_text = emotion_result.get(
                 "summary", "I noticed something. How are you holding up?"
@@ -344,29 +314,21 @@ class Orchestrator:
         sensor: dict,
         results: dict,
     ) -> float:
-        """
-        SCORE = (Emotional_Relevance × w_emotion)
-              + (Timing             × w_timing)
-              + (Memory_Alignment   × w_memory)
-              + (Action_Quality     × w_action)
-              + (Intrusiveness_Penalty × w_intrusive)
+        """Compute weighted score [0-100] unless candidate provides an explicit override."""
+        if "score_override" in candidate:
+            return float(candidate["score_override"])
 
-        Each sub-score is 0–100.
-        """
         w = scoring_weights
-
-        emotional_relevance = min(state.get("stress_score", 0), 100)
-
+        emotional_relevance = min(max(as_float(state.get("stress_score"), 0.0), 0.0), 100.0)
         timing_score = self._compute_timing(sensor)
-
-        memory_data = results.get("memory", {})
-        memory_score = memory_data.get("alignment_score", 50.0)
-
-        action_quality = candidate.get("action_quality", 60.0)
-
-        # Intrusiveness is inverse: high intrusiveness → lower score
-        intrusiveness_raw = candidate.get("intrusiveness", 50.0)
-        intrusiveness_penalty = 100 - intrusiveness_raw
+        memory_data = results.get("memory") or {}
+        if memory_data and memory_data.get("has_memories", True):
+            memory_score = as_float(memory_data.get("alignment_score"), 50.0)
+        else:
+            memory_score = 50.0
+        action_quality = as_float(candidate.get("action_quality"), 60.0)
+        intrusiveness_raw = as_float(candidate.get("intrusiveness"), 50.0)
+        intrusiveness_penalty = 100.0 - intrusiveness_raw
 
         score = (
             emotional_relevance * w.w_emotion
@@ -378,26 +340,18 @@ class Orchestrator:
         return round(score, 2)
 
     def _compute_timing(self, sensor: dict) -> float:
-        """
-        Timing score (0–100): penalise if battery is low or screen has been
-        on for a very long time (user likely fatigued).
-        """
-        battery = sensor.get("battery_level", 100)
-        screen_min = sensor.get("screen_on_time", 0) / 60  # seconds → minutes
+        """Timing score (0-100) based on battery and session length."""
+        battery = max(0, min(as_int(sensor.get("battery_level"), 100), 100))
+        screen_min = max(0.0, as_float(sensor.get("screen_on_time"), 0.0) / 60.0)
 
-        battery_factor = battery / 100  # 0.0 – 1.0
-        fatigue_factor = max(0, 1 - screen_min / 180)  # degrades over 3 h
+        battery_factor = battery / 100.0
+        fatigue_factor = max(0.0, 1.0 - screen_min / 180.0)
+        return round((battery_factor * 0.5 + fatigue_factor * 0.5) * 100.0, 1)
 
-        return round((battery_factor * 0.5 + fatigue_factor * 0.5) * 100, 1)
-
-    # ──────────────────────────────────────────────────────────────────────────
-    # Laptop push
-    # ──────────────────────────────────────────────────────────────────────────
-
-    async def _push_to_laptop(self, session_id: str, response: dict, ctx: dict):
-        """Forward a UI command to the connected Laptop Chrome Extension."""
-        ws = self.laptop_connections.get(session_id)
-        if not ws:
+    async def _push_to_laptop(self, session_id: str, response: dict):
+        """Forward a UI command to connected Laptop Chrome Extension(s)."""
+        targets = self._target_laptops(session_id)
+        if not targets:
             return
 
         ui_command = {
@@ -411,22 +365,17 @@ class Orchestrator:
                 "source_device": "android",
             },
         }
-        try:
-            await ws.send_json(ui_command)
-            logger.info(f"UICommand pushed to laptop session: {session_id}")
-        except Exception as exc:
-            logger.warning(f"Failed to push to laptop: {exc}")
-
-    # ──────────────────────────────────────────────────────────────────────────
-    # Memory storage
-    # ──────────────────────────────────────────────────────────────────────────
+        for ws in targets:
+            try:
+                await ws.send_json(ui_command)
+            except Exception as exc:
+                logger.warning("Failed to push to laptop: %s", exc)
 
     async def _store_memory(self, ctx: dict, response_text: str, agent_used: str = ""):
-        """Compress and store a memory episode in ChromaDB."""
+        """Compress and store a memory episode in ChromaDB without blocking loop."""
         if agent_used == "memory" or "I remember" in response_text:
-            logger.info(
-                "Skipping memory storage for recall prompt to prevent recursion"
-            )
+            return
+        if not self.chroma:
             return
         try:
             meta = ctx["metadata"]
@@ -441,18 +390,19 @@ class Orchestrator:
                 f"Action: {response_text[:100]}"
             )
 
-            self.chroma.add_memory(
+            await asyncio.to_thread(
+                self.chroma.add_memory,
                 doc_id=meta["message_id"],
                 text=summary,
                 metadata={
-                    "timestamp": meta["timestamp"],
-                    "session_id": meta["session_id"],
-                    "device_id": meta["device_id"],
-                    "emotion": state.get("emotion_label", "unknown"),
+                    "timestamp": str(meta["timestamp"]),
+                    "session_id": str(meta["session_id"]),
+                    "device_id": str(meta["device_id"]),
+                    "emotion": str(state.get("emotion_label", "unknown")),
                     "stress_score": str(state.get("stress_score", 0)),
-                    "location": sensor.get("location", "unknown"),
+                    "location": str(sensor.get("location", "unknown")),
                     "action": response_text,
                 },
             )
         except Exception as exc:
-            logger.warning(f"Memory storage failed: {exc}")
+            logger.warning("Memory storage failed: %s", exc)

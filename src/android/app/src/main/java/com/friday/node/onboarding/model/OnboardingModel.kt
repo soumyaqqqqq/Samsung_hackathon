@@ -8,7 +8,7 @@ data class SensorModule(
     val icon: String,
     val color: String,
     val permissionRequired: String,
-    var isEnabled: Boolean = false,
+    var isEnabled: Boolean = true,
     var statusMessage: String = "WAITING FOR SYNC"
 )
 

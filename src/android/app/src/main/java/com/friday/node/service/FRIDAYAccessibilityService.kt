@@ -12,6 +12,15 @@ import org.json.JSONObject
 class FRIDAYAccessibilityService : AccessibilityService() {
 
     private val TAG = "FRIDAY_Accessibility"
+    private val configManager by lazy { com.friday.node.config.OnboardingConfigManager(this) }
+
+    // Sensitive app prefixes that must never have content or URLs inspected
+    private val sensitiveApps = listOf(
+        "com.sbi.", "com.chase.", "com.bankofamerica.", "net.one97.paytm",
+        "com.google.android.apps.nbu.paisa.user", "com.phonepe.app", "in.org.npci.upiapp",
+        "com.google.android.apps.authenticator2", "com.authy.", "com.1password.",
+        "com.bitwarden.", "com.lastpass.", "org.keepass", "org.thoughtcrime.securesms"
+    )
 
     // Tracking parameters for typing cadence metrics
     private var lastTypeTimestamp = 0L
@@ -23,15 +32,47 @@ class FRIDAYAccessibilityService : AccessibilityService() {
     private var lastRecordedVideoId: String? = null
     private var lastRecordedMediaTitle: String? = null
 
+    private fun isPrivateOrSensitive(event: AccessibilityEvent, packageName: String, rootNode: AccessibilityNodeInfo?): Boolean {
+        if (event.isPassword) return true
+        if (sensitiveApps.any { packageName.startsWith(it, ignoreCase = true) }) return true
+        if (rootNode != null && isBrowserPackage(packageName)) {
+            val incognitoChrome = rootNode.findAccessibilityNodeInfosByViewId("com.android.chrome:id/incognito_icon")
+            if (!incognitoChrome.isNullOrEmpty()) return true
+            val incognitoText = rootNode.findAccessibilityNodeInfosByText("You've gone incognito")
+            if (!incognitoText.isNullOrEmpty()) return true
+            val secretSamsung = rootNode.findAccessibilityNodeInfosByText("Secret mode")
+            if (!secretSamsung.isNullOrEmpty()) return true
+        }
+        return false
+    }
+
+    private fun isBrowserPackage(packageName: String): Boolean {
+        return packageName == "com.android.chrome" ||
+            packageName == "com.sec.android.app.sbrowser" ||
+            packageName == "org.mozilla.firefox"
+    }
+
+    private fun clearActiveBrowserOrMediaState() {
+        val wasActive = (ContextObjectBuilder.activePage != null || ContextObjectBuilder.activeMedia != null)
+        ContextObjectBuilder.activePage = null
+        ContextObjectBuilder.activeMedia = null
+        if (wasActive) {
+            lastRecordedUrl = null
+            lastRecordedVideoId = null
+            lastRecordedMediaTitle = null
+            sendBroadcast(android.content.Intent("com.friday.node.TRIGGER_CONTEXT_PUSH").apply {
+                setPackage(this@FRIDAYAccessibilityService.packageName)
+            })
+        }
+    }
+
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
-        val configManager = com.friday.node.config.OnboardingConfigManager(this)
         if (!configManager.isModuleEnabled("Accessibility & Touch")) {
             return
         }
 
-        // Check our localized optimizer before running operations
         if (BatteryOptimizer.getCurrentMode() == BatteryOptimizer.RuntimeMode.GHOST) {
-            // Ghost Mode Rule: Accessibility processing is disabled to protect battery life
+            clearActiveBrowserOrMediaState()
             return
         }
 
@@ -41,16 +82,18 @@ class FRIDAYAccessibilityService : AccessibilityService() {
             // 1. Capture App Switching and Window Focus shifts
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
                 if (currentPackage.isNotEmpty()) {
+                    if (sensitiveApps.any { currentPackage.startsWith(it, ignoreCase = true) }) {
+                        clearActiveBrowserOrMediaState()
+                        return
+                    }
                     val contextPacket = JSONObject().apply {
                         put("type", "app_switch")
                         put("package_name", currentPackage)
                         put("timestamp", System.currentTimeMillis())
                     }
 
-                    Log.d(TAG, "Window switched to focus app: $currentPackage")
                     WebSocketManager.getInstance().sendEvent(contextPacket.toString())
 
-                    // Emit lightweight AMBIENT_CONTEXT_UPDATE for cross-device handoff continuity
                     val ambientPacket = JSONObject().apply {
                         put("type", "AMBIENT_CONTEXT_UPDATE")
                         put("payload", JSONObject().apply {
@@ -61,24 +104,24 @@ class FRIDAYAccessibilityService : AccessibilityService() {
                     }
                     WebSocketManager.getInstance().sendEvent(ambientPacket.toString())
 
-                    // Local broadcast for UI update
                     val localIntent = android.content.Intent("com.friday.node.APP_SWITCH_DETECTED").apply {
+                        setPackage(packageName)
                         putExtra("package_name", currentPackage)
                         putExtra("timestamp", System.currentTimeMillis())
                     }
                     sendBroadcast(localIntent)
 
-                    trackBrowserOrYoutubeActivity(currentPackage)
+                    trackBrowserOrYoutubeActivity(currentPackage, event)
                 }
             }
 
-            // 2. Capture Content Changes to calculate Typing Cadence (without collecting raw keystrokes)
+            // 2. Capture Content Changes to calculate Typing Cadence (never raw keystrokes)
             AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
+                if (event.isPassword) return
                 val currentTimestamp = System.currentTimeMillis()
 
                 if (lastTypeTimestamp != 0L) {
                     val gap = currentTimestamp - lastTypeTimestamp
-                    // Only process consecutive character interactions within a normal threshold (2 seconds)
                     if (gap in 10..2000) {
                         keyCount++
                         totalDeltaTime += gap
@@ -86,7 +129,6 @@ class FRIDAYAccessibilityService : AccessibilityService() {
                 }
                 lastTypeTimestamp = currentTimestamp
 
-                // Every 10 keystrokes, calculate typing speed indicators and stream to Compute Hub
                 if (keyCount >= 10) {
                     val averageCadenceMs = if (keyCount > 0) totalDeltaTime / keyCount else 0
 
@@ -96,29 +138,26 @@ class FRIDAYAccessibilityService : AccessibilityService() {
                         put("timestamp", currentTimestamp)
                     }
 
-                    Log.d(TAG, "Streaming evaluated typing speed cadence delta: $averageCadenceMs ms")
                     WebSocketManager.getInstance().sendEvent(cadencePacket.toString())
 
-                    // Local broadcast for UI update
                     val localIntent = android.content.Intent("com.friday.node.TYPING_CADENCE_DETECTED").apply {
+                        setPackage(packageName)
                         putExtra("average_delay_ms", averageCadenceMs)
                         putExtra("timestamp", currentTimestamp)
                     }
                     sendBroadcast(localIntent)
 
-                    // Reset interval variables
                     keyCount = 0
                     totalDeltaTime = 0L
                 }
             }
 
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
-                // In Aware or Ghost mode, skip heavy view-tree inspection to preserve battery
                 if (BatteryOptimizer.getCurrentMode() != BatteryOptimizer.RuntimeMode.ACTIVE) {
                     return
                 }
                 if (currentPackage.isNotEmpty() && isTargetBrowserOrMediaApp(currentPackage)) {
-                    trackBrowserOrYoutubeActivity(currentPackage)
+                    trackBrowserOrYoutubeActivity(currentPackage, event)
                 }
             }
         }
@@ -131,27 +170,22 @@ class FRIDAYAccessibilityService : AccessibilityService() {
                 packageName == "com.google.android.youtube"
     }
 
-    private fun trackBrowserOrYoutubeActivity(packageName: String) {
+    private fun trackBrowserOrYoutubeActivity(packageName: String, event: AccessibilityEvent? = null) {
         val now = System.currentTimeMillis()
-        if (now - lastTrackTime < 5000L) return
-        lastTrackTime = now
-
         try {
             if (!isTargetBrowserOrMediaApp(packageName)) {
-                val wasActive = (ContextObjectBuilder.activePage != null || ContextObjectBuilder.activeMedia != null)
-                ContextObjectBuilder.activePage = null
-                ContextObjectBuilder.activeMedia = null
-                if (wasActive) {
-                    lastRecordedUrl = null
-                    lastRecordedVideoId = null
-                    lastRecordedMediaTitle = null
-                    Log.d(TAG, "Left active page/media. Triggering immediate push.")
-                    sendBroadcast(android.content.Intent("com.friday.node.TRIGGER_CONTEXT_PUSH"))
-                }
+                clearActiveBrowserOrMediaState()
                 return
             }
+            if (now - lastTrackTime < 5000L) return
+            lastTrackTime = now
 
             val rootNode = rootInActiveWindow ?: return
+            if (event != null && isPrivateOrSensitive(event, packageName, rootNode)) {
+                ContextObjectBuilder.activePage = null
+                ContextObjectBuilder.activeMedia = null
+                return
+            }
             
             if (packageName == "com.android.chrome" || packageName == "com.sec.android.app.sbrowser" || packageName == "org.mozilla.firefox") {
                 val extracted = findBrowserUrl(rootNode)
@@ -169,8 +203,9 @@ class FRIDAYAccessibilityService : AccessibilityService() {
                     ContextObjectBuilder.activePage = activePageObj
                     if (changed) {
                         lastRecordedUrl = sanitized.sanitizedUrl
-                        Log.d(TAG, "Privacy Sanitizer: browser domain changed to ${sanitized.domain} [${sanitized.category}]")
-                        sendBroadcast(android.content.Intent("com.friday.node.TRIGGER_CONTEXT_PUSH"))
+                        sendBroadcast(android.content.Intent("com.friday.node.TRIGGER_CONTEXT_PUSH").apply {
+                            setPackage(this@FRIDAYAccessibilityService.packageName)
+                        })
                     }
                     
                     // Parse YouTube details if url is a YouTube link
@@ -201,8 +236,9 @@ class FRIDAYAccessibilityService : AccessibilityService() {
                             ContextObjectBuilder.activeMedia = activeMediaObj
                             if (mediaChanged) {
                                 lastRecordedVideoId = videoId
-                                Log.d(TAG, "Extracted YouTube media changed: videoId=$videoId")
-                                sendBroadcast(android.content.Intent("com.friday.node.TRIGGER_CONTEXT_PUSH"))
+                                sendBroadcast(android.content.Intent("com.friday.node.TRIGGER_CONTEXT_PUSH").apply {
+                                    setPackage(this@FRIDAYAccessibilityService.packageName)
+                                })
                             }
                         }
                     } else {
@@ -210,41 +246,33 @@ class FRIDAYAccessibilityService : AccessibilityService() {
                         ContextObjectBuilder.activeMedia = null
                         if (mediaWasActive) {
                             lastRecordedVideoId = null
-                            sendBroadcast(android.content.Intent("com.friday.node.TRIGGER_CONTEXT_PUSH"))
+                            sendBroadcast(android.content.Intent("com.friday.node.TRIGGER_CONTEXT_PUSH").apply {
+                                setPackage(this@FRIDAYAccessibilityService.packageName)
+                            })
                         }
                     }
                 }
             } else if (packageName == "com.google.android.youtube") {
-                // Try to extract video title from YouTube app
+                // Native app lacks a reliable video ID; track as an active page without broken empty-ID watch URLs.
                 val title = findYoutubeVideoTitle(rootNode)
                 if (!title.isNullOrBlank()) {
                     val sanitizedTitle = title.take(80)
                     val activePageObj = JSONObject().apply {
                         put("domain", "youtube.com")
                         put("category", "MEDIA_STREAMING")
-                        put("url", "https://youtube.com")
+                        put("url", "https://www.youtube.com/results?search_query=" + android.net.Uri.encode(sanitizedTitle))
                         put("title", "YouTube: $sanitizedTitle")
                         put("timestamp", now)
                     }
-                    val pageChanged = (lastRecordedUrl != "https://youtube.com")
+                    val changed = (sanitizedTitle != lastRecordedMediaTitle)
                     ContextObjectBuilder.activePage = activePageObj
-                    if (pageChanged) {
-                        lastRecordedUrl = "https://youtube.com"
-                    }
-                    
-                    val activeMediaObj = JSONObject().apply {
-                        put("provider", "youtube")
-                        put("video_id", "")
-                        put("title", sanitizedTitle)
-                        put("playback_timestamp_seconds", 0)
-                        put("timestamp", now)
-                    }
-                    val mediaChanged = (sanitizedTitle != lastRecordedMediaTitle)
-                    ContextObjectBuilder.activeMedia = activeMediaObj
-                    if (mediaChanged || pageChanged) {
+                    ContextObjectBuilder.activeMedia = null
+                    if (changed) {
                         lastRecordedMediaTitle = sanitizedTitle
-                        Log.d(TAG, "Extracted YouTube App title changed: $sanitizedTitle")
-                        sendBroadcast(android.content.Intent("com.friday.node.TRIGGER_CONTEXT_PUSH"))
+                        lastRecordedUrl = activePageObj.getString("url")
+                        sendBroadcast(android.content.Intent("com.friday.node.TRIGGER_CONTEXT_PUSH").apply {
+                            setPackage(this@FRIDAYAccessibilityService.packageName)
+                        })
                     }
                 }
             }

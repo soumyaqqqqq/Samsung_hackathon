@@ -1,6 +1,8 @@
 package com.friday.node
 
+import com.friday.node.ml.StressBands
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -36,6 +38,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -43,6 +46,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.friday.node.data.remote.VoiceState
+import com.friday.node.utils.CryptoUtils
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -197,7 +201,10 @@ fun getProcessedAttentionTasks(tasks: List<JSONObject>): List<JSONObject> {
             put("message", summary); put("timestamp", getSafeTimestamp(sorted[0]))
         }
     }
-    return (cards + processedNotifs).sortedByDescending { getSafeTimestamp(it) }.take(6)
+    return (cards + processedNotifs).sortedWith(
+        compareByDescending<JSONObject> { it.optDouble("score", 0.0) }
+            .thenByDescending { getSafeTimestamp(it) }
+    ).take(6)
 }
 
 @Composable
@@ -478,17 +485,19 @@ fun MindTab(
     isReduceInterruptActive: Boolean,
     onToggleFocusMode: () -> Unit,
     onToggleReduceInterrupt: () -> Unit,
-    onExplainStress: () -> Unit
+    onExplainStress: () -> Unit,
+    onCheckIn: (com.friday.node.ml.CheckIn.Choice) -> Unit = {},
+    scoreSource: String = ""
 ) {
     val subtitleText = when {
         stress == 0 -> "Learning routine..."
-        stress >= 75 -> "Elevated Stress"
-        stress >= 50 -> "Focused & Engaged"
+        stress >= StressBands.CRITICAL -> "Elevated Stress"
+        stress >= StressBands.ELEVATED -> "Focused & Engaged"
         else -> "Calm & Balanced"
     }
     val insightText = when {
         stress == 0 -> "Ambient tracking active. As we collect telemetry from your app switching and typing speeds, personalized cognitive insights will appear here."
-        stress >= 75 -> "Your stress score is high ($stress%). We detect multiple context transitions. A short break is recommended."
+        stress >= StressBands.CRITICAL -> "Your stress score is high ($stress%). We detect multiple context transitions. A short break is recommended."
         appSwitches > 8 -> "Frequent app switching detected. Try to isolate your environment to stay in deep focus."
         else -> "Focus metrics look solid today. Your typing cadence is consistent and app switching is minimal."
     }
@@ -531,8 +540,8 @@ fun MindTab(
                     Column(modifier = Modifier.weight(1f)) {
                         val gaugeLabel = when {
                             stress == 0 -> "Awaiting telemetry data."
-                            stress >= 75 -> "High cognitive load detected."
-                            stress >= 50 -> "Moderate load. Stay focused."
+                            stress >= StressBands.CRITICAL -> "High cognitive load detected."
+                            stress >= StressBands.ELEVATED -> "Moderate load. Stay focused."
                             else -> "Low load. You're in the zone."
                         }
                         Text(gaugeLabel, fontSize = 17.sp, fontWeight = FontWeight.Medium, color = MaterialTheme.colorScheme.onSurface)
@@ -565,7 +574,7 @@ fun MindTab(
             Text(stringResource(R.string.title_current_state), fontSize = 11.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurfaceVariant)
             HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f))
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                BiometricMetricItem("Stress", "$stress%", when { stress >= 75 -> "Elevated"; stress >= 50 -> "Moderate"; else -> "Stable" })
+                BiometricMetricItem("Stress", "$stress%", when { stress >= StressBands.CRITICAL -> "Elevated"; stress >= StressBands.ELEVATED -> "Moderate"; else -> "Stable" })
                 BiometricMetricItem("Focus", focusPercentage, when { focusPercentage == "Learning..." -> "Learning..."; appSwitches > 5 -> "Distracted"; else -> "High Perf" })
                 BiometricMetricItem("Cadence", if (typingCadenceMs == 0L) "--" else "${typingCadenceMs}ms", when {
                     typingCadenceMs == 0L -> "No Input"; typingCadenceMs in 10..180 -> "Fast"; typingCadenceMs > 600 -> "Slow"; else -> "Consistent"
@@ -573,14 +582,31 @@ fun MindTab(
             }
             Spacer(Modifier.height(8.dp))
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                BiometricMetricItem("Confidence", confidencePercentage, when { confidencePercentage == "Learning..." -> "Learning..."; stress >= 75 -> "Fluctuating"; else -> "Stable" })
+                BiometricMetricItem("Confidence", confidencePercentage, when { confidencePercentage == "Learning..." -> "Learning..."; stress >= StressBands.CRITICAL -> "Fluctuating"; else -> "Stable" })
                 BiometricMetricItem("Social Load", if (notificationsCount == 0) "0%" else "${socialScore.toInt()}%", when { notificationsCount == 0 -> "Quiet"; socialScore >= 60 -> "Demanding"; else -> "Introvert" })
+            }
+            Spacer(Modifier.height(8.dp))
+            if (scoreSource.isNotEmpty()) {
+                Text("Score source: $scoreSource", fontSize = 10.sp, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Text("Does this feel right?", fontSize = 11.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            val checkInEnabled = confidencePercentage != "Learning..."
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(
+                    com.friday.node.ml.CheckIn.Choice.CALMER to "😌 Calmer",
+                    com.friday.node.ml.CheckIn.Choice.ABOUT_RIGHT to "👍 About right",
+                    com.friday.node.ml.CheckIn.Choice.MORE_STRESSED to "😣 More stressed"
+                ).forEach { (choice, label) ->
+                    OutlinedButton(onClick = { onCheckIn(choice) }, enabled = checkInEnabled, shape = RoundedCornerShape(12.dp), contentPadding = PaddingValues(horizontal = 6.dp), modifier = Modifier.weight(1f)) {
+                        Text(label, fontSize = 11.sp, maxLines = 1)
+                    }
+                }
             }
         }
 
         // Emotion agent
-        val eTitle = when { stress == 0 -> "Stable"; stress >= 70 -> "High Arousal"; else -> "Focused & Confident" }
-        val eDesc = when { stress == 0 -> "Ambient tracking active. Analyzing focus patterns."; stress >= 70 -> "Slight stress spike detected. Take deep breaths."; else -> "Stable typing rhythms and low application switching detected." }
+        val eTitle = when { stress == 0 -> "Stable"; stress >= StressBands.FOCUS_SHIELD -> "High Arousal"; else -> "Focused & Confident" }
+        val eDesc = when { stress == 0 -> "Ambient tracking active. Analyzing focus patterns."; stress >= StressBands.FOCUS_SHIELD -> "Slight stress spike detected. Take deep breaths."; else -> "Stable typing rhythms and low application switching detected." }
         Card(shape = RoundedCornerShape(24.dp), colors = CardDefaults.cardColors(containerColor = ColorBlockMint), modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -664,15 +690,13 @@ fun MindTab(
         }
 
         // Memory Correlation
-        val cal = java.util.Calendar.getInstance().apply { add(java.util.Calendar.MONTH, -3) }
-        val pastMonth = SimpleDateFormat("MMMM yyyy", Locale.getDefault()).format(cal.time)
-        val matchPct = memoryMatchPercentage.replace("%", "").toIntOrNull() ?: 0
+        val matchPct = memoryMatchPercentage.replace("%", "").toIntOrNull()
         val (mLabel, mColor, mBg) = when {
-            matchPct > 75 -> Triple("HIGH HISTORICAL FIT", Color(0xFF64B5F6), Color(0x1A64B5F6))
-            matchPct > 45 -> Triple("MODERATE FIT", Color(0xFFBA68C8), Color(0x1ABA68C8))
-            else -> Triple("NOVEL PATTERNFLOW", Color(0xFF90A4AE), Color(0x1A90A4AE))
+            matchPct != null && matchPct > 75 -> Triple("HIGH HISTORICAL FIT", Color(0xFF64B5F6), Color(0x1A64B5F6))
+            matchPct != null && matchPct > 45 -> Triple("MODERATE FIT", Color(0xFFBA68C8), Color(0x1ABA68C8))
+            else -> Triple("ON-DEVICE BASELINE", Color(0xFF90A4AE), Color(0x1A90A4AE))
         }
-        val outcome = when { stress >= 75 -> "High cognitive load detected. Recommend task transition."; stress >= 50 -> "Moderate stress. High focus but stable output."; else -> "Balanced flow state. Smooth task transitions." }
+        val outcome = when { stress >= StressBands.CRITICAL -> "High cognitive load detected. Recommend task transition."; stress >= StressBands.ELEVATED -> "Moderate stress. High focus but stable output."; else -> "Balanced flow state. Smooth task transitions." }
         Card(
             shape = RoundedCornerShape(24.dp),
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -685,7 +709,11 @@ fun MindTab(
                     Box(modifier = Modifier.clip(RoundedCornerShape(8.dp)).background(mBg).padding(horizontal = 8.dp, vertical = 4.dp)) { Text(mLabel, fontSize = 9.sp, fontWeight = FontWeight.Bold, color = mColor) }
                 }
                 Spacer(Modifier.height(12.dp))
-                Text("Similar Past Events: $memoryMatchPercentage Match to $pastMonth Baseline.", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface)
+                Text(
+                    if (matchPct != null) "Similar Past Events: $memoryMatchPercentage Match to Baseline."
+                    else "Personal Welford baseline active (memory recall requires hub).",
+                    fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface
+                )
                 Spacer(Modifier.height(6.dp))
                 Text("Outcome: $outcome", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
@@ -859,7 +887,8 @@ fun ContinuityTab(
                     ) { Text(stringResource(R.string.btn_prioritize_automatically), color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.Bold) }
                 }
             }
-        } else {
+        } else if (isDebuggableApp(LocalContext.current)) {
+            // Demo-only: injects a fake FRIDAY_CARD. Hidden in release builds.
             Button(
                 onClick = onSimulateJourney,
                 colors = ButtonDefaults.buttonColors(containerColor = Color.Transparent),
@@ -870,7 +899,7 @@ fun ContinuityTab(
         }
 
         // Cognitive balance status card
-        val highStress = stressScore > 65
+        val highStress = stressScore >= StressBands.FOCUS_SHIELD
         val cardBg = if (highStress) (if (isDarkThemeGlobal) Color(0xFF4C0505) else Color(0xFFFEE2E2)) else (if (isDarkThemeGlobal) Color(0xFF064E3B) else Color(0xFFD1FAE5))
         val iconTint = if (highStress) (if (isDarkThemeGlobal) Color(0xFFFCA5A5) else Color(0xFF991B1B)) else (if (isDarkThemeGlobal) Color(0xFF34D399) else Color(0xFF065F46))
         val bodyColor = if (highStress) (if (isDarkThemeGlobal) Color(0xFFFECACA) else Color(0xFF7F1D1D)) else (if (isDarkThemeGlobal) Color(0xFFA7F3D0) else Color(0xFF065F46))
@@ -927,7 +956,7 @@ fun ContinuityTab(
         if (timelineEvents.isNotEmpty()) {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text("LIVE ACTIVITY LOG", fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.onSurfaceVariant, fontWeight = FontWeight.Bold)
-                val recentTimeline = remember(timelineEvents.size) { timelineEvents.take(10) }
+                val recentTimeline = timelineEvents.take(10)
                 recentTimeline.forEach { TimelineRowItem(it) }
             }
         }
@@ -962,6 +991,7 @@ fun SettingsTab(
     onManageDevices: () -> Unit,
     onDownloadModel: () -> Unit,
     onDeleteModel: () -> Unit,
+    onResetModel: () -> Unit = {},
     onCancelDownload: () -> Unit,
     onSimulateDrop: () -> Unit,
     onSimulateReconnect: () -> Unit,
@@ -1012,11 +1042,7 @@ fun SettingsTab(
             Column(modifier = Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 Text(stringResource(R.string.title_privacy_data), fontSize = 32.sp, fontWeight = FontWeight.Black, color = MaterialTheme.colorScheme.onSurface)
                 val prefs = remember { context.getSharedPreferences("friday_settings", Context.MODE_PRIVATE) }
-                var dataProcessing by remember { mutableStateOf(prefs.getBoolean("data_processing", true)) }
-                var cloudBackup by remember { mutableStateOf(prefs.getBoolean("cloud_backup", true)) }
                 var dataEncryption by remember { mutableStateOf(prefs.getBoolean("data_encryption", true)) }
-                ToggleRow(stringResource(R.string.hint_data_processing), stringResource(R.string.hint_mostly_on_device), dataProcessing) { dataProcessing = it; prefs.edit().putBoolean("data_processing", it).apply(); onToast(if (it) "On-device processing enabled" else "Disabled") }
-                ToggleRow(stringResource(R.string.hint_cloud_backup), checked = cloudBackup) { cloudBackup = it; prefs.edit().putBoolean("cloud_backup", it).apply(); onToast(if (it) "Cloud backup enabled" else "Disabled") }
                 ToggleRow(stringResource(R.string.hint_data_encryption), checked = dataEncryption) { dataEncryption = it; prefs.edit().putBoolean("data_encryption", it).apply(); onToast(if (it) "Encryption enabled" else "Disabled") }
                 Spacer(Modifier.height(4.dp))
                 Button(
@@ -1063,7 +1089,7 @@ fun SettingsTab(
             }
         }
 
-        // On-Device Neural AI (Optional)
+        // On-Device Rule Engine & Legacy Model Cleanup
         Card(
             shape = RoundedCornerShape(24.dp),
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -1071,44 +1097,30 @@ fun SettingsTab(
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(modifier = Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                Text("ON-DEVICE NEURAL AI (OPTIONAL)", fontSize = 11.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("ON-DEVICE INTELLIGENCE", fontSize = 11.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("On-Device Model & Personal Baseline Active", fontSize = 20.sp, fontWeight = FontWeight.Black, color = MaterialTheme.colorScheme.onSurface)
+                Text("Scores stress on the phone from your personal baseline and learns from your check-ins. The hub refines it when connected.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                var confirmReset by remember { mutableStateOf(false) }
+                OutlinedButton(onClick = { confirmReset = true }, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+                    Text("Reset model", fontWeight = FontWeight.Bold)
+                }
+                if (confirmReset) {
+                    AlertDialog(
+                        onDismissRequest = { confirmReset = false },
+                        title = { Text("Reset model?") },
+                        text = { Text("FRIDAY forgets what it learned from your check-ins and goes back to the default model.") },
+                        confirmButton = { TextButton(onClick = { confirmReset = false; onResetModel() }) { Text("Reset") } },
+                        dismissButton = { TextButton(onClick = { confirmReset = false }) { Text("Cancel") } }
+                    )
+                }
                 if (isModelDownloaded) {
-                    Text("Phi-3 Mini INT4 Active", fontSize = 22.sp, fontWeight = FontWeight.Black, color = MaterialTheme.colorScheme.onSurface)
-                    Text("Local neural LLM (2.3 GB) installed in app storage for rich offline reasoning.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Button(
                         onClick = onDeleteModel,
                         colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("Delete Model & Free Storage (2.3 GB)", color = MaterialTheme.colorScheme.onError, fontWeight = FontWeight.Bold)
-                    }
-                } else if (isDownloadingModel) {
-                    Text("Downloading Neural Model...", fontSize = 22.sp, fontWeight = FontWeight.Black, color = MaterialTheme.colorScheme.onSurface)
-                    val pct = (downloadProgress * 100).toInt()
-                    Text("Progress: $pct% (${String.format(Locale.US, "%.0f", downloadProgress * 2300f)} / 2300 MB)", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    LinearProgressIndicator(
-                        progress = { downloadProgress },
-                        modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp))
-                    )
-                    Button(
-                        onClick = onCancelDownload,
-                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("Cancel Download", color = MaterialTheme.colorScheme.onSurfaceVariant, fontWeight = FontWeight.Bold)
-                    }
-                } else {
-                    Text("Rule Heuristics Active", fontSize = 22.sp, fontWeight = FontWeight.Black, color = MaterialTheme.colorScheme.onSurface)
-                    Text("Using ultra-fast on-device heuristics (<10ms, 0 MB storage). You can optionally download the 2.3 GB Phi-3 Mini INT4 neural model over the internet for local LLM intelligence.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Button(
-                        onClick = onDownloadModel,
-                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("Download Neural Model (2.3 GB)", color = MaterialTheme.colorScheme.onPrimary, fontWeight = FontWeight.Bold)
+                        Text("Delete Legacy Phi-3 Files (2.3 GB)", color = MaterialTheme.colorScheme.onError, fontWeight = FontWeight.Bold)
                     }
                 }
             }
@@ -1155,6 +1167,39 @@ fun SettingsTab(
                     OutlinedTextField(value = hubPort, onValueChange = onHubPortChanged, label = { Text("Port", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp) }, singleLine = true, colors = OutlinedTextFieldDefaults.colors(focusedTextColor = MaterialTheme.colorScheme.onSurface, unfocusedTextColor = MaterialTheme.colorScheme.onSurface, focusedBorderColor = MaterialTheme.colorScheme.onSurface, unfocusedBorderColor = Color.LightGray), modifier = Modifier.weight(1f))
                 }
                 Button(onClick = onConnectHub, colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.onSurface), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.btn_connect_manually), color = MaterialTheme.colorScheme.surface) }
+
+                // Hub secret: must equal FRIDAY_HMAC_SECRET on the hub, or the hub refuses this phone over Wi-Fi.
+                var hubSecret by remember { mutableStateOf("") }
+                val secretIsDefault = remember(hubSecret) { CryptoUtils.isUsingDefaultHubSecret(context) }
+                Text(
+                    if (secretIsDefault) "HUB SECRET — NOT SET (hub will refuse Wi-Fi connections)" else "HUB SECRET — SET",
+                    fontSize = 11.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold,
+                    color = if (secretIsDefault) Color(0xFFD32F2F) else MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = hubSecret,
+                    onValueChange = { hubSecret = it },
+                    label = { Text("Hub secret (FRIDAY_HMAC_SECRET)", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp) },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    colors = OutlinedTextFieldDefaults.colors(focusedTextColor = MaterialTheme.colorScheme.onSurface, unfocusedTextColor = MaterialTheme.colorScheme.onSurface, focusedBorderColor = MaterialTheme.colorScheme.onSurface, unfocusedBorderColor = Color.LightGray),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Button(
+                    onClick = {
+                        if (hubSecret.trim().length < 16) {
+                            onToast("Secret must be at least 16 characters")
+                        } else {
+                            CryptoUtils.setHubHmacSecret(context, hubSecret)
+                            hubSecret = ""
+                            onToast("Hub secret saved")
+                            onConnectHub()
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.onSurface),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("Save secret & reconnect", color = MaterialTheme.colorScheme.surface) }
             }
         }
 
@@ -1197,7 +1242,7 @@ fun SettingsTab(
                     border = BorderStroke(1.dp, Color.Black),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text("Trigger ONNX Fallback", color = Color.Black, fontWeight = FontWeight.Bold)
+                    Text("Test Local Engine", color = Color.Black, fontWeight = FontWeight.Bold)
                 }
                 Button(
                     onClick = onSimulateReconnect,
@@ -1426,14 +1471,14 @@ fun NotificationBriefingCard(tasks: List<JSONObject>, stressScore: Int) {
         } else {
             when (hour) {
                 in 5..11 -> listOf(BriefItem("Morning Focus Window", "Telemetry indicates optimal recovery. High-focus activity recommended.", "academic"), BriefItem("System Status", "Background processing clean. Energy profile optimal.", "general"))
-                in 12..16 -> listOf(BriefItem(if (stressScore > 50) "Cognitive Rest Recommended" else "Mid-Day Performance", if (stressScore > 50) "High cognitive load. Consider a 5-minute offline break." else "Cognitive load stable. Maintain your current work cadence.", if (stressScore > 50) "academic" else "general"), BriefItem("Environmental State", "Conditions normal. Perfect for productive tasks.", "weather"))
+                in 12..16 -> listOf(BriefItem(if (stressScore >= StressBands.ELEVATED) "Cognitive Rest Recommended" else "Mid-Day Performance", if (stressScore >= StressBands.ELEVATED) "High cognitive load. Consider a 5-minute offline break." else "Cognitive load stable. Maintain your current work cadence.", if (stressScore >= StressBands.ELEVATED) "academic" else "general"), BriefItem("Environmental State", "Conditions normal. Perfect for productive tasks.", "weather"))
                 in 17..21 -> listOf(BriefItem("Evening Reflection", "Core focus targets completed. Clear cognitive peaks recorded.", "academic"), BriefItem("Security", "Local telemetry synchronized. All logs encrypted locally.", "general"))
                 else -> listOf(BriefItem("Sleep Cycle", "Recommended sleep window approaching. Filters activated.", "weather"), BriefItem("Maintenance", "On-device ML optimizations running under sleep cycles.", "general"))
             }
         }
     }
 
-    val footer = when { stressScore > 75 -> "High stress detected. Recommending a short break."; stressScore > 45 -> "Elevated load. Keeping notifications quiet."; else -> "You seem rested. Prioritizing high-value tasks." }
+    val footer = when { stressScore >= StressBands.CRITICAL -> "High stress detected. Recommending a short break."; stressScore >= StressBands.ELEVATED -> "Elevated load. Keeping notifications quiet."; else -> "You seem rested. Prioritizing high-value tasks." }
 
     Card(
         shape = RoundedCornerShape(24.dp),
@@ -1604,3 +1649,7 @@ private fun RippleWaveLoaderCompose() {
         }
     }
 }
+
+/** True only for debuggable (debug) builds; used to hide demo/simulation controls in release. */
+fun isDebuggableApp(context: Context): Boolean =
+    (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0

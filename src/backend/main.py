@@ -1,7 +1,6 @@
 """
 FRIDAY - main.py
-FastAPI app, WebSocket handlers, validation
-Handles Android and Laptop WebSocket connections.
+FastAPI app, WebSocket handlers, local-only data/admin controls, and voice relay.
 """
 
 import asyncio
@@ -9,42 +8,44 @@ import hashlib
 import hmac
 import json
 import logging
+import re
+import sys
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Optional
+from urllib.parse import urlparse
 
+import httpx
 import uvicorn
 from fastapi import (
     FastAPI,
-    WebSocket,
-    WebSocketDisconnect,
+    File,
     HTTPException,
     Query,
     Request as FastAPIRequest,
+    UploadFile,
+    WebSocket,
+    WebSocketDisconnect,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, FileResponse, JSONResponse
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-import os
-import sys
-from pathlib import Path
-
-# Add backend directory to sys.path to enable local imports when started from root
 backend_dir = str(Path(__file__).resolve().parent)
 if backend_dir not in sys.path:
     sys.path.insert(0, backend_dir)
 
-from config import settings
-from state import _ollama_lock, _voice_active
-from database.sqlite_store import SQLiteStore
+import state as shared_state
+from ml import features as ml_features, store as ml_store, train as ml_train
+from ml.spec import load_spec
+from config import as_float, as_int, settings
+from crisis import HELPLINE_MESSAGE, detect_crisis
 from database.chroma_store import ChromaStore
-from validation.orchestrator import Orchestrator
+from database.sqlite_store import SQLiteStore
 from discovery import start_discovery_service
-# ──────────────────────────────────────────────────────────────────────────────
-# Logging
-# ──────────────────────────────────────────────────────────────────────────────
+from validation.orchestrator import Orchestrator
 
 logging.basicConfig(
     level=logging.INFO,
@@ -52,17 +53,92 @@ logging.basicConfig(
 )
 logger = logging.getLogger("friday.main")
 
+_LOCAL_HOSTS = {"127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost", "testclient"}
+_LOCAL_HOST_HEADERS = {"localhost", "127.0.0.1", "::1"}
+_PROXY_HEADERS = (
+    "x-forwarded-for",
+    "forwarded",
+    "x-real-ip",
+    "x-forwarded-host",
+    "x-original-host",
+)
+
+
+def _extract_host_without_port(raw_host: str) -> str:
+    host = raw_host.strip().lower()
+    if host.startswith("["):
+        end = host.find("]")
+        return host[1:end] if end != -1 else host
+    if ":" in host:
+        return host.split(":", 1)[0]
+    return host
+
+
+def _is_local_connection(conn) -> bool:
+    """Allow direct loopback connections only; reject tunnels, proxies, and DNS-rebound Host headers."""
+    headers = {k.lower(): v for k, v in conn.headers.items()}
+    if any(h in headers for h in _PROXY_HEADERS):
+        return False
+    client_host = conn.client.host if conn.client else None
+    if client_host not in _LOCAL_HOSTS:
+        return False
+
+    raw_host = headers.get("host", "")
+    if not raw_host:
+        return client_host == "testclient"
+    hostname = _extract_host_without_port(raw_host)
+    if client_host == "testclient" and hostname == "testserver":
+        return True
+    return hostname in _LOCAL_HOST_HEADERS
+
+
+def _require_local_http(request: FastAPIRequest) -> None:
+    if not _is_local_connection(request):
+        raise HTTPException(
+            status_code=403,
+            detail="Endpoint is restricted to the local hub machine.",
+        )
+
+
+def _is_allowed_ws_origin(origin: Optional[str]) -> bool:
+    """Require an explicit local/extension Origin header for browser/extension sockets."""
+    if not origin or not isinstance(origin, str):
+        return False
+    return bool(re.match(settings.allowed_origin_regex, origin.strip()))
+
+
+def _verify_auth_headers(conn) -> bool:
+    """Verify signed X-Friday-Timestamp + X-Friday-Signature auth (headers or query params)."""
+    headers = {k.lower(): v for k, v in conn.headers.items()}
+    query = getattr(conn, "query_params", {}) or {}
+    ts_str = headers.get("x-friday-timestamp") or query.get("ts")
+    sig = headers.get("x-friday-signature") or query.get("sig")
+    if not ts_str or not sig:
+        return False
+    try:
+        ts_val = int(ts_str)
+    except (TypeError, ValueError):
+        return False
+    if abs(int(time.time()) - ts_val) > 300:
+        return False
+    if settings.hmac_secret_is_default and not _is_local_connection(conn):
+        # The default secret ships in the repo and the APK, so a signature made with it proves nothing.
+        return False
+    return verify_hmac(f"friday-auth:{ts_val}".encode("utf-8"), str(sig))
+
+
+def _is_authorized_voice_conn(conn) -> bool:
+    """Allow voice/transcribe access from direct loopback or HMAC-authenticated Android LAN clients."""
+    return _is_local_connection(conn) or _verify_auth_headers(conn)
+
+
 # ──────────────────────────────────────────────────────────────────────────────
 # Connection Manager (thread-safe singleton)
 # ──────────────────────────────────────────────────────────────────────────────
 
 
 class ConnectionManager:
-    """
-    Singleton that wraps all active WebSocket connections and shared session
-    state behind asyncio.Lock() guards.  Persistent state (recent apps, tabs,
-    context snapshots) is backed by SQLite so nothing is lost on restart.
-    """
+    """Singleton wrapping active WebSockets and hydrated session caches."""
 
     _instance: Optional["ConnectionManager"] = None
 
@@ -77,58 +153,54 @@ class ConnectionManager:
             return
         self._initialized = True
 
-        # Live connection maps (inherently ephemeral — websockets die on restart)
         self.android_connections: dict[str, WebSocket] = {}
         self.laptop_connections: dict[str, WebSocket] = {}
         self._conn_lock = asyncio.Lock()
 
-        # In-memory caches (hydrated from SQLite on startup)
         self.latest_contexts: dict[str, dict] = {}
         self.recent_apps_history: list[dict] = []
         self.recent_tabs_history: list[dict] = []
 
         self.last_notified_laptop_url: Optional[str] = None
+        self.last_notified_laptop_by_device: dict[str, str] = {}
         self.last_notified_laptop_timestamp: float = 0
 
-    def hydrate_from_db(self, db_store):
-        """Load persisted state from SQLite on startup."""
-        self.recent_apps_history = db_store.get_recent_apps(limit=4)
-        self.recent_tabs_history = db_store.get_recent_tabs(limit=3)
-        # Hydrate latest contexts from persisted snapshots
-        import json as _json
-
-        for row in db_store._conn.execute(
-            "SELECT session_id, payload FROM context_snapshots ORDER BY updated_at DESC LIMIT 10"
-        ).fetchall():
-            try:
-                self.latest_contexts[row[0]] = _json.loads(row[1])
-            except Exception:
-                pass
+    def hydrate_from_db(self, db_store: SQLiteStore):
+        """Load decrypted persisted state from SQLite on startup."""
+        self.recent_apps_history[:] = db_store.get_recent_apps(limit=4)
+        self.recent_tabs_history[:] = db_store.get_recent_tabs(limit=3)
+        self.latest_contexts.clear()
+        for session_id, ctx_dict in db_store.get_context_snapshots(limit=10):
+            self.latest_contexts[session_id] = ctx_dict
         logger.info(
-            f"ConnectionManager hydrated: {len(self.recent_apps_history)} apps, "
-            f"{len(self.recent_tabs_history)} tabs, {len(self.latest_contexts)} contexts"
+            "ConnectionManager hydrated: %d apps, %d tabs, %d contexts",
+            len(self.recent_apps_history),
+            len(self.recent_tabs_history),
+            len(self.latest_contexts),
         )
 
     async def add_android(self, device_id: str, ws: WebSocket):
         async with self._conn_lock:
             self.android_connections[device_id] = ws
 
-    async def remove_android(self, device_id: str):
+    async def remove_android(self, device_id: str, expected_ws: Optional[WebSocket] = None) -> bool:
         async with self._conn_lock:
-            self.android_connections.pop(device_id, None)
+            if expected_ws is None or self.android_connections.get(device_id) is expected_ws:
+                return self.android_connections.pop(device_id, None) is not None
+        return False
 
     async def add_laptop(self, session_id: str, ws: WebSocket):
         async with self._conn_lock:
             self.laptop_connections[session_id] = ws
 
-    async def remove_laptop(self, session_id: str):
+    async def remove_laptop(self, session_id: str, expected_ws: Optional[WebSocket] = None):
         async with self._conn_lock:
-            self.laptop_connections.pop(session_id, None)
+            if expected_ws is None or self.laptop_connections.get(session_id) is expected_ws:
+                self.laptop_connections.pop(session_id, None)
 
 
 conn_mgr = ConnectionManager()
 
-# Backward-compatible module-level aliases so existing code keeps working
 android_connections = conn_mgr.android_connections
 laptop_connections = conn_mgr.laptop_connections
 latest_contexts = conn_mgr.latest_contexts
@@ -146,7 +218,7 @@ async def broadcast_laptop_status():
         ],
         "timestamp": int(time.time() * 1000),
     }
-    for dev_id, android_ws in list(android_connections.items()):
+    for _, android_ws in list(android_connections.items()):
         try:
             await android_ws.send_json(status_payload)
         except Exception:
@@ -155,44 +227,27 @@ async def broadcast_laptop_status():
 
 def get_app_details(package_name: str) -> dict:
     mapping = {
-        "com.android.chrome": {
-            "name": "Chrome",
-            "icon": "language",
-            "color": "#4285F4",
-        },
+        "com.android.chrome": {"name": "Chrome", "icon": "language", "color": "#4285F4"},
         "com.sec.android.app.sbrowser": {
             "name": "Samsung Internet",
             "icon": "language",
             "color": "#0c32cf",
         },
-        "org.mozilla.firefox": {
-            "name": "Firefox",
-            "icon": "language",
-            "color": "#FF7139",
-        },
+        "org.mozilla.firefox": {"name": "Firefox", "icon": "language", "color": "#FF7139"},
         "com.google.android.youtube": {
             "name": "YouTube",
             "icon": "play_circle",
             "color": "#FF0000",
         },
-        "com.google.android.gm": {
-            "name": "Gmail",
-            "icon": "drafts",
-            "color": "#EA4335",
-        },
+        "com.google.android.gm": {"name": "Gmail", "icon": "drafts", "color": "#EA4335"},
         "com.whatsapp": {"name": "WhatsApp", "icon": "messages", "color": "#25D366"},
         "com.slack": {"name": "Slack", "icon": "category", "color": "#4A154B"},
-        "com.android.settings": {
-            "name": "Settings",
-            "icon": "settings",
-            "color": "#757575",
-        },
+        "com.android.settings": {"name": "Settings", "icon": "settings", "color": "#757575"},
         "com.friday.node": {"name": "FRIDAY", "icon": "category", "color": "#00E676"},
     }
     if package_name in mapping:
         return mapping[package_name].copy()
 
-    # Generic fallback
     name = package_name.split(".")[-1].capitalize()
     return {"name": name, "icon": "category", "color": "#757575"}
 
@@ -202,13 +257,11 @@ def update_recent_apps(package_name: str):
         return
     details = get_app_details(package_name)
     details["timestamp"] = time.time()
-    # Update in-memory cache
     conn_mgr.recent_apps_history[:] = [
         app for app in conn_mgr.recent_apps_history if app["name"] != details["name"]
     ]
     conn_mgr.recent_apps_history.insert(0, details)
     conn_mgr.recent_apps_history[:] = conn_mgr.recent_apps_history[:4]
-    # Persist to SQLite
     if db:
         db.upsert_recent_app(
             name=details["name"],
@@ -221,10 +274,7 @@ def update_recent_apps(package_name: str):
 def update_recent_tabs(title: str, url: str):
     if not url or not title:
         return
-    # Clean up url format for display: e.g. remove protocol and long path
     try:
-        from urllib.parse import urlparse
-
         parsed = urlparse(url)
         display_url = parsed.netloc + parsed.path
         if len(display_url) > 40:
@@ -238,13 +288,11 @@ def update_recent_tabs(title: str, url: str):
         "link": url,
         "timestamp": time.time(),
     }
-    # Update in-memory cache
     conn_mgr.recent_tabs_history[:] = [
         tab for tab in conn_mgr.recent_tabs_history if tab["link"] != url
     ]
     conn_mgr.recent_tabs_history.insert(0, details)
     conn_mgr.recent_tabs_history[:] = conn_mgr.recent_tabs_history[:3]
-    # Persist to SQLite
     if db:
         db.upsert_recent_tab(
             title=title,
@@ -254,9 +302,9 @@ def update_recent_tabs(title: str, url: str):
         )
 
 
-async def push_laptop_leftover_notification(device_id: str, android_ws: WebSocket):
-    lm = getattr(orchestrator, "last_laptop_media", None)
-    lp = getattr(orchestrator, "last_laptop_page", None)
+async def push_laptop_leftover_notification(device_id: str, android_ws: WebSocket, force: bool = False):
+    lm = getattr(orchestrator, "last_laptop_media", None) if orchestrator else None
+    lp = getattr(orchestrator, "last_laptop_page", None) if orchestrator else None
 
     tasks = []
     if lm:
@@ -272,17 +320,17 @@ async def push_laptop_leftover_notification(device_id: str, android_ws: WebSocke
     tasks.sort(key=lambda x: x[0], reverse=True)
     ts, task_type, task_data, target_url = tasks[0]
 
-    if target_url == conn_mgr.last_notified_laptop_url:
+    if not force and target_url == conn_mgr.last_notified_laptop_by_device.get(device_id):
         return
 
     conn_mgr.last_notified_laptop_url = target_url
+    conn_mgr.last_notified_laptop_by_device[device_id] = target_url
     conn_mgr.last_notified_laptop_timestamp = ts
 
     title = task_data.get(
         "title", "YouTube Video" if task_type == "media" else "Webpage"
     )
     update_recent_tabs(title, target_url)
-
     await broadcast_laptop_status()
 
     if task_type == "media":
@@ -301,11 +349,8 @@ async def push_laptop_leftover_notification(device_id: str, android_ws: WebSocke
                 "timestamp": int(time.time() * 1000),
             }
             await android_ws.send_json(payload)
-            logger.info(
-                f"Pushed laptop media handoff to Android {device_id} on device switch"
-            )
-        except Exception as e:
-            logger.warning(f"Failed to push media handoff on device switch: {e}")
+        except Exception as exc:
+            logger.warning("Failed to push media handoff on device switch: %s", exc)
     else:
         try:
             payload = {
@@ -318,18 +363,13 @@ async def push_laptop_leftover_notification(device_id: str, android_ws: WebSocke
                 "timestamp": int(time.time() * 1000),
             }
             await android_ws.send_json(payload)
-            logger.info(
-                f"Pushed laptop page handoff to Android {device_id} on device switch"
-            )
-        except Exception as e:
-            logger.warning(f"Failed to push page handoff on device switch: {e}")
+        except Exception as exc:
+            logger.warning("Failed to push page handoff on device switch: %s", exc)
 
 
 def get_dynamic_pending_states(ctx: Optional[dict]) -> list[dict]:
     pending = []
-    sensor = ctx.get("sensor_data", {}) if ctx else {}
 
-    # 1. Last Phone Page (if present)
     last_phone_page = (
         getattr(orchestrator, "last_phone_page", None) if orchestrator else None
     )
@@ -343,7 +383,6 @@ def get_dynamic_pending_states(ctx: Optional[dict]) -> list[dict]:
             }
         )
 
-    # 2. Last Phone Media (if present)
     last_phone_media = (
         getattr(orchestrator, "last_phone_media", None) if orchestrator else None
     )
@@ -361,7 +400,6 @@ def get_dynamic_pending_states(ctx: Optional[dict]) -> list[dict]:
             }
         )
 
-    # 3. Last Laptop Page (if present and not already in pending)
     last_laptop_page = (
         getattr(orchestrator, "last_laptop_page", None) if orchestrator else None
     )
@@ -377,7 +415,6 @@ def get_dynamic_pending_states(ctx: Optional[dict]) -> list[dict]:
                 }
             )
 
-    # 4. Last Laptop Media (if present and not already in pending)
     last_laptop_media = (
         getattr(orchestrator, "last_laptop_media", None) if orchestrator else None
     )
@@ -396,35 +433,29 @@ def get_dynamic_pending_states(ctx: Optional[dict]) -> list[dict]:
                 }
             )
 
-    # 5. Active workspace task in progress (if present)
     active_task = ctx.get("active_task") if ctx else None
-    if active_task:
-        desc = active_task.get("description", "Active Task")
+    if isinstance(active_task, dict):
+        desc = active_task.get("description") or active_task.get("name") or "Active Task"
+        task_link = active_task.get("url", "")
         pending.append(
             {
                 "type": "terminal",
                 "name": desc,
                 "status": "In progress",
-                "link": "https://github.com/friday-ecosystem",
+                "link": task_link,
             }
         )
 
     return pending
 
 
+ML_SPEC = load_spec()
 db: Optional[SQLiteStore] = None
 chroma: Optional[ChromaStore] = None
 orchestrator: Optional[Orchestrator] = None
-voice_agent = None  # Initialized in lifespan
+voice_agent = None
 zeroconf_instance = None
 zeroconf_info = None
-_ollama_lock = None
-_voice_active = False
-
-
-# ──────────────────────────────────────────────────────────────────────────────
-# Lifespan (startup / shutdown)
-# ──────────────────────────────────────────────────────────────────────────────
 
 
 @asynccontextmanager
@@ -432,6 +463,13 @@ async def lifespan(app: FastAPI):
     global db, chroma, orchestrator, voice_agent, zeroconf_instance, zeroconf_info
 
     logger.info("FRIDAY backend starting up …")
+    if settings.hmac_secret_is_default:
+        logger.warning(
+            "FRIDAY_HMAC_SECRET is the public default: only loopback clients will be accepted. "
+            "Set FRIDAY_HMAC_SECRET in src/backend/.env to allow the Android app over Wi-Fi."
+        )
+    if not settings.ENFORCE_HMAC:
+        logger.warning("ENFORCE_HMAC=false: Android frames are accepted without signatures.")
     db = SQLiteStore(settings.SQLITE_PATH)
     chroma = ChromaStore(settings.CHROMA_PATH)
     orchestrator = Orchestrator(
@@ -442,48 +480,39 @@ async def lifespan(app: FastAPI):
     orchestrator.last_phone_media = None
     orchestrator.last_phone_page = None
 
-    # Hydrate persistent state from SQLite (recent apps, tabs, contexts)
     conn_mgr.hydrate_from_db(db)
 
-    # Initialize voice transcription agent (whisper.cpp)
     try:
         from agents.voice import VoiceAgent
 
         voice_agent = VoiceAgent()
         logger.info("VoiceAgent initialized successfully.")
-    except Exception as e:
-        logger.warning(f"VoiceAgent unavailable (whisper.cpp not built?): {e}")
+    except Exception as exc:
+        logger.warning("VoiceAgent unavailable (whisper.cpp not built?): %s", exc)
         voice_agent = None
 
     logger.info("All stores and orchestrator initialised.")
 
     try:
         zeroconf_instance, zeroconf_info = await start_discovery_service(settings.PORT)
-    except Exception as e:
-        import traceback
-
-        logger.warning(
-            f"Failed to start Zeroconf discovery: {e}\n{traceback.format_exc()}"
-        )
+    except Exception as exc:
+        logger.warning("Failed to start Zeroconf discovery: %s", exc)
 
     yield
 
     logger.info("FRIDAY backend shutting down …")
-
+    if orchestrator:
+        await orchestrator.drain_background_tasks()
     if zeroconf_instance and zeroconf_info:
         try:
-            logger.info("Stopping Zeroconf service discovery …")
             await zeroconf_instance.zeroconf.async_unregister_service(zeroconf_info)
             await zeroconf_instance.async_close()
-        except Exception as e:
-            logger.warning(f"Failed to clean up Zeroconf: {e}")
+        except Exception as exc:
+            logger.warning("Failed to clean up Zeroconf: %s", exc)
 
-    db.close()
+    if db:
+        db.close()
 
-
-# ──────────────────────────────────────────────────────────────────────────────
-# App
-# ──────────────────────────────────────────────────────────────────────────────
 
 app = FastAPI(
     title="FRIDAY Backend",
@@ -494,111 +523,16 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=[],
+    allow_origin_regex=settings.allowed_origin_regex,
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization"],
 )
 
-# Serve static demo files (assignment_submit.html etc.)
 _static_dir = Path(__file__).resolve().parent / "static"
 if _static_dir.is_dir():
     app.mount(
         "/static", StaticFiles(directory=str(_static_dir), html=True), name="static"
-    )
-
-
-# ──────────────────────────────────────────────────────────────────────────────
-# Model Download Endpoint — serves ONNX model to Android clients
-# ──────────────────────────────────────────────────────────────────────────────
-
-MODEL_CACHE_DIR = Path(__file__).resolve().parent / "models" / "phi3-mini-onnx"
-MODEL_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-
-
-async def _download_from_huggingface():
-    """Download Phi-3 Mini ONNX model from Hugging Face using huggingface_hub."""
-    try:
-        from huggingface_hub import hf_hub_download
-        from optimum.onnxruntime import ORTModelForCausalLM
-        import torch
-        import logging
-
-        logger.info("Downloading Phi-3 Mini from Hugging Face...")
-
-        # Download the model from Hugging Face
-        model_id = "microsoft/Phi-3-mini-4k-instruct"
-
-        # Download Safetensors model and convert to ONNX
-        model = ORTModelForCausalLM.from_pretrained(model_id, export=True, device="cpu")
-
-        # Save the ONNX model
-        onnx_path = MODEL_CACHE_DIR / "phi3_mini_int4.onnx"
-        model.save_pretrained(str(MODEL_CACHE_DIR))
-
-        logger.info(f"ONNX model saved to {onnx_path}")
-        return str(onnx_path)
-    except Exception as e:
-        logger.error(f"Failed to download/convert model from Hugging Face: {e}")
-        raise
-
-
-@app.on_event("startup")
-async def download_model_on_startup():
-    """Download the ONNX model from Hugging Face on startup if not already cached."""
-    onnx_file = MODEL_CACHE_DIR / "phi3_mini_int4.onnx"
-    data_file = MODEL_CACHE_DIR / "phi3_mini_int4.onnx.data"
-
-    if not onnx_file.exists() or onnx_file.stat().st_size < 1_000 or not data_file.exists() or data_file.stat().st_size < 1_000_000:
-        logger.info("ONNX model not cached. Downloading from Hugging Face...")
-        try:
-            await _download_from_huggingface()
-            logger.info("ONNX model download and conversion complete.")
-        except Exception as e:
-            logger.warning(f"Could not download ONNX model: {e}")
-    else:
-        logger.info(f"ONNX model already cached at {onnx_file}")
-
-
-@app.get("/api/model/phi3-mini-onnx")
-async def download_onnx_model(request: FastAPIRequest, info: bool = False):
-    """
-    Serve the ONNX model files to Android clients, or return metadata.
-    """
-    onnx_file = MODEL_CACHE_DIR / "phi3_mini_int4.onnx"
-    data_file = MODEL_CACHE_DIR / "phi3_mini_int4.onnx.data"
-
-    if not onnx_file.exists():
-        return JSONResponse(status_code=404, content={"error": "Model not available. Check backend logs."})
-
-    accept = request.headers.get("accept", "")
-    if info or ("application/json" in accept and "application/octet-stream" not in accept and "*/*" not in accept):
-        return {
-            "model_url": "/api/model/phi3-mini-onnx",
-            "model_size": onnx_file.stat().st_size if onnx_file.exists() else 0,
-            "data_url": "/api/model/phi3-mini-onnx-data",
-            "data_size": data_file.stat().st_size if data_file.exists() else 0,
-        }
-
-    return FileResponse(
-        path=str(onnx_file.resolve()),
-        media_type="application/octet-stream",
-        filename="phi3_mini_int4.onnx",
-    )
-
-
-@app.get("/api/model/phi3-mini-onnx-data")
-async def download_onnx_model_data():
-    """
-    Serve the ONNX model tensor weight data file to Android clients.
-    """
-    data_file = MODEL_CACHE_DIR / "phi3_mini_int4.onnx.data"
-    if not data_file.exists():
-        return JSONResponse(status_code=404, content={"error": "Model data not available. Check backend logs."})
-
-    return FileResponse(
-        path=str(data_file.resolve()),
-        media_type="application/octet-stream",
-        filename="phi3_mini_int4.onnx.data",
     )
 
 
@@ -610,22 +544,87 @@ async def download_onnx_model_data():
 def verify_hmac(payload_bytes: bytes, signature: str) -> bool:
     """Verify HMAC-SHA256 signature on incoming Android payloads."""
     expected = hmac.new(
-        settings.HMAC_SECRET.encode(),
+        settings.HMAC_SECRET.encode("utf-8"),
         payload_bytes,
         hashlib.sha256,
     ).hexdigest()
     return hmac.compare_digest(expected, signature)
 
 
+def _handle_ml_sync(data: dict) -> dict:
+    """Store a phone's labelled samples (idempotent by id) and its current model; reply with the ids kept."""
+    samples = data.get("samples")
+    device_id = data.get("device_id")
+    if not isinstance(samples, list) or not isinstance(device_id, str) or not device_id or len(device_id) > 128:
+        return {"error": "invalid_ml_sync"}
+    if len(samples) > ml_store.MAX_BATCH:
+        return {"error": "batch_too_large"}
+    if data.get("spec_version") != ML_SPEC["spec_version"] or not db:
+        return {"type": "ML_SAMPLES_ACK", "ids": []}
+    n = len(ML_SPEC["features"])
+    good = [s for s in samples if isinstance(s, dict) and ml_store.valid_sample(s, n)]
+    ids = ml_store.upsert_samples(db, device_id, good)
+    model = data.get("current_model")
+    if isinstance(model, dict) and isinstance(model.get("version"), str) and 0 < len(model["version"]) <= 64 \
+            and ml_store.finite_numbers(model.get("weights"), n) and ml_store.finite_numbers([model.get("bias")], 1):
+        ml_store.save_model(db, device_id, model["version"], "device", model["weights"], model["bias"])
+    return {"type": "ML_SAMPLES_ACK", "ids": ids}
+
+
+def _maybe_retrain(device_id) -> Optional[dict]:
+    """Retrain on this device's labels when enough new ones arrived; returns a MODEL_UPDATE or None."""
+    if not db or not isinstance(device_id, str):
+        return None
+    samples = ml_store.labelled_samples(db, device_id)
+    since = ml_store.last_training_ts(db, device_id)
+    n_new = sum(1 for s in samples if since is None or s["ts"] > since)
+    if not ml_train.should_retrain(len(samples), n_new, ML_SPEC):
+        return None
+    w, b, _ = ml_store.latest_weights(db, device_id, ML_SPEC)
+    r = ml_train.train(samples, w, b, ML_SPEC)
+    version = f"hub-{device_id}-{int(time.time())}"
+    ml_store.save_model(db, device_id, version, "hub", r["weights"], r["bias"], max(s["ts"] for s in samples))
+    return {"type": "MODEL_UPDATE", "version": version, "spec_version": ML_SPEC["spec_version"], **r}
+
+
+def _hub_assessment(device_id: str, user_state: dict) -> Optional[dict]:
+    """Score the phone's own feature vector with the shared model (the hub has no baselines of its own)."""
+    x, present = user_state.get("ml_features"), user_state.get("ml_present")
+    n = len(ML_SPEC["features"])
+    if not isinstance(x, list) or not isinstance(present, list) or len(x) != n or len(present) != n:
+        return None
+    if not ml_store.finite_numbers(x, n):
+        return None
+    try:
+        x = [float(v) for v in x]
+        present = [bool(v) for v in present]
+        n_min = int(user_state.get("ml_min_samples") or 0)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    weights, bias, version = (
+        ml_store.latest_weights(db, device_id, ML_SPEC) if db
+        else (ML_SPEC["defaults"]["weights"], ML_SPEC["defaults"]["bias"], "default")
+    )
+    r = ml_features.score_from_features(x, present, bool(user_state.get("ml_flow")), 0, n_min, ML_SPEC, weights, bias)
+    return {"type": "STRESS_ASSESSMENT", "score": r["score"], "band": r["band"], "confidence": r["confidence"],
+            "source": "hub", "model_version": version, "ts": int(time.time() * 1000)}
+
+
 def validate_context_object(data: dict) -> tuple[bool, str]:
     """Validate required fields in a ContextObject."""
+    if not isinstance(data, dict):
+        return False, "Payload must be a JSON object"
     required_top = {"metadata", "user_state", "sensor_data"}
     missing = required_top - data.keys()
     if missing:
         return False, f"Missing top-level keys: {missing}"
 
+    meta = data.get("metadata")
+    if not isinstance(meta, dict) or not isinstance(data.get("user_state"), dict) or not isinstance(data.get("sensor_data"), dict):
+        return False, "Top-level fields must be JSON objects"
+
     meta_required = {"timestamp", "device_id", "session_id", "message_id"}
-    missing_meta = meta_required - data["metadata"].keys()
+    missing_meta = meta_required - meta.keys()
     if missing_meta:
         return False, f"Missing metadata keys: {missing_meta}"
 
@@ -649,57 +648,96 @@ async def health_check():
 
 
 @app.get("/api/status", tags=["system"])
-async def agent_status():
-    """Return agent availability and memory store sizes."""
+async def agent_status(request: FastAPIRequest):
+    """Return agent availability and memory store sizes (hub machine only)."""
+    _require_local_http(request)
+    mem_count = await asyncio.to_thread(chroma.count) if chroma else 0
+    log_count = await asyncio.to_thread(db.count_logs) if db else 0
     return {
         "agents": orchestrator.agent_status() if orchestrator else {},
-        "memory_count": chroma.count() if chroma else 0,
-        "kpi_log_count": db.count_logs() if db else 0,
+        "memory_count": mem_count,
+        "kpi_log_count": log_count,
     }
 
 
 @app.get("/api/logs", tags=["kpi"])
 async def export_logs(
+    request: FastAPIRequest,
     start_date: Optional[str] = Query(
         None, description="ISO date filter e.g. 2026-01-01"
     ),
-    limit: int = Query(1000, le=10000),
+    limit: int = Query(1000, ge=1, le=10000),
 ):
-    """
-    Export KPI logs as JSON for judge verification.
-    Filter by start_date (YYYY-MM-DD) and limit.
-    """
+    """Export KPI logs as JSON (hub machine only)."""
+    _require_local_http(request)
     if db is None:
         raise HTTPException(status_code=503, detail="Database not ready")
-    rows = db.export_logs(start_date=start_date, limit=limit)
+    rows = await asyncio.to_thread(db.export_logs, start_date=start_date, limit=limit)
     return {"count": len(rows), "logs": rows}
+
+
+@app.get("/api/my-data", tags=["privacy"])
+async def get_my_data(request: FastAPIRequest):
+    """Return all locally persisted user data (hub machine only)."""
+    _require_local_http(request)
+    if db is None:
+        raise HTTPException(status_code=503, detail="Database not ready")
+    data = await asyncio.to_thread(db.get_my_data)
+    data["memory_count"] = await asyncio.to_thread(chroma.count) if chroma else 0
+    return data
+
+
+@app.delete("/api/my-data", tags=["privacy"])
+async def delete_my_data(request: FastAPIRequest):
+    """Erase all stored user data on the hub (hub machine only)."""
+    _require_local_http(request)
+    if db is None:
+        raise HTTPException(status_code=503, detail="Database not ready")
+    if orchestrator:
+        await orchestrator.drain_background_tasks()
+        orchestrator.last_laptop_media = None
+        orchestrator.last_laptop_page = None
+        orchestrator.last_phone_media = None
+        orchestrator.last_phone_page = None
+    deleted_tables = await asyncio.to_thread(db.delete_my_data)
+    deleted_memories = await asyncio.to_thread(chroma.clear_all) if chroma else 0
+    conn_mgr.latest_contexts.clear()
+    conn_mgr.recent_apps_history.clear()
+    conn_mgr.recent_tabs_history.clear()
+    conn_mgr.last_notified_laptop_url = None
+    conn_mgr.last_notified_laptop_by_device.clear()
+    conn_mgr.last_notified_laptop_timestamp = 0
+    return {
+        "status": "deleted",
+        "deleted_tables": deleted_tables,
+        "deleted_memories": deleted_memories,
+    }
 
 
 @app.post("/api/onboarding/complete", tags=["onboarding"])
 async def onboarding_complete(request: FastAPIRequest):
-    """
-    Receive onboarding completion notification from Android.
-    Stores device config and enabled modules for session tracking.
-    """
+    """Receive onboarding completion notification from local or authenticated Android client."""
+    if settings.ENFORCE_HMAC and not (_is_local_connection(request) or _verify_auth_headers(request)):
+        raise HTTPException(status_code=403, detail="Authentication required")
     try:
         body = await request.json()
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid JSON body")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Body must be a JSON object")
 
-    device_id = body.get("device_id", "unknown")
-    enabled_modules = body.get("enabled_modules", [])
-    modules_count = body.get("modules_enabled", 0)
-    config = body.get("configuration", {})
-    timestamp = body.get("timestamp", int(time.time() * 1000))
+    device_id = str(body.get("device_id") or "unknown")[:128]
+    modules_count = as_int(body.get("modules_enabled"), 0)
 
     logger.info(
-        f"Onboarding complete: device={device_id}, "
-        f"modules_enabled={modules_count}, modules={enabled_modules}"
+        "Onboarding complete: device=%s, modules_enabled=%s",
+        device_id,
+        modules_count,
     )
 
-    # Log to KPI database
     if db:
-        db.log_session_event(
+        await asyncio.to_thread(
+            db.log_session_event,
             session_id=f"onboarding_{device_id}",
             device_id=device_id,
             event_type="onboarding_complete",
@@ -728,19 +766,15 @@ BROWSER_PACKAGES = {
 
 
 async def handle_device_disconnect(device_id: str):
-    """
-    Called when an Android device drops its WebSocket.
-    Queries the last persisted context snapshot and, if the user was mid-browser
-    session or has pending items, flags a PENDING_HANDOFF.
-    """
+    """Flag PENDING_HANDOFF on Android disconnect if a browser/media session was active."""
     if not db:
         return
 
-    last_ctx = db.get_latest_context(device_id)
+    last_ctx = await asyncio.to_thread(db.get_latest_context, device_id)
     active_app = last_ctx.get("active_app", "")
     active_page = last_ctx.get("active_page")
     raw_data = last_ctx.get("raw", {})
-    items = raw_data.get("sensor_data", {}).get("items", [])
+    items = (raw_data.get("sensor_data") or {}).get("items", [])
 
     if active_app in BROWSER_PACKAGES or active_page or items:
         context_summary = json.dumps(
@@ -753,14 +787,14 @@ async def handle_device_disconnect(device_id: str):
                 "disconnect_ts": int(time.time() * 1000),
             }
         )
-        db.set_handoff_state(
-            device_id, status="PENDING_HANDOFF", context_json=context_summary
+        await asyncio.to_thread(
+            db.set_handoff_state,
+            device_id,
+            status="PENDING_HANDOFF",
+            context_json=context_summary,
         )
-        logger.info(
-            f"PENDING_HANDOFF flagged for {device_id} (app={active_app}, items_count={len(items)})"
-        )
+        logger.info("PENDING_HANDOFF flagged for %s (items_count=%d)", device_id, len(items))
 
-        # Push instant notification to every connected laptop
         handoff_payload = {
             "type": "PENDING_HANDOFF",
             "user_id": device_id,
@@ -769,7 +803,7 @@ async def handle_device_disconnect(device_id: str):
             "items": items,
             "timestamp": int(time.time() * 1000),
         }
-        for l_sid, l_ws in list(laptop_connections.items()):
+        for _, l_ws in list(laptop_connections.items()):
             try:
                 await l_ws.send_json(handoff_payload)
             except Exception:
@@ -777,11 +811,11 @@ async def handle_device_disconnect(device_id: str):
 
 
 @app.post("/api/handoff/simulate_disconnect", tags=["continuity"])
-async def simulate_disconnect():
-    """
-    Demo-only endpoint: pretends the Android device just dropped offline
-    with a browser session and multiple background tasks active.
-    """
+async def simulate_disconnect(request: FastAPIRequest):
+    """Demo-only endpoint (hub machine + DEBUG mode only)."""
+    _require_local_http(request)
+    if not settings.DEBUG:
+        raise HTTPException(status_code=404, detail="Simulation endpoint disabled in production mode.")
     demo_id = "demo_samsung_phone"
     mock_ctx = {
         "metadata": {
@@ -823,56 +857,53 @@ async def simulate_disconnect():
                 },
             ],
         },
-        "user_state": {"stress_score": 42},
+        "user_state": {"stress_score": 0},
     }
     if db:
         db.save_context_snapshot(demo_id, json.dumps(mock_ctx), time.time())
 
-    # Reuse the real disconnect handler
     await handle_device_disconnect(demo_id)
     return {
         "status": "simulated",
-        "message": "PENDING_HANDOFF with multiple mock sites flagged and broadcast.",
+        "message": "PENDING_HANDOFF with mock sites flagged and broadcast.",
     }
 
 
 @app.get("/api/telemetry", tags=["telemetry"])
-async def get_telemetry(session_id: Optional[str] = Query(None)):
-    """
-    Get real-time telemetry data (stress, focus, tasks, media) for a session.
-    """
+async def get_telemetry(
+    request: FastAPIRequest,
+    session_id: Optional[str] = Query(None),
+):
+    """Get real-time telemetry data (hub machine only)."""
+    _require_local_http(request)
     ctx = None
     if session_id and session_id in latest_contexts:
         ctx = latest_contexts[session_id]
     elif latest_contexts:
-        # fallback to the most recent context across all sessions
         ctx = list(latest_contexts.values())[-1]
 
-    # Map context to the schema expected by content.js
     if ctx:
-        sensor = ctx.get("sensor_data", {})
-        user_state = ctx.get("user_state", {})
+        sensor = ctx.get("sensor_data") or {}
+        user_state = ctx.get("user_state") or {}
         active_task = ctx.get("active_task")
 
-        # Focus efficiency calculation based on app switches and typo rate
-        app_switches = sensor.get("app_switches", 0)
-        typo_rate = sensor.get("typo_rate", 0.0)
+        app_switches = as_int(sensor.get("app_switches"), 0)
+        notif_count = as_int(sensor.get("notification_count"), 0)
         focus_efficiency = 100 - min(
-            int((app_switches / 15 * 40) + (typo_rate * 300)), 90
+            int((app_switches / 15 * 50) + (notif_count / 10 * 40)), 90
         )
 
-        # Map active task
         active_task_payload = None
-        if active_task:
+        if isinstance(active_task, dict):
             deadline_str = active_task.get("deadline")
             time_left = ""
             if deadline_str:
                 try:
-                    from datetime import datetime, timezone
-
                     deadline = datetime.fromisoformat(
-                        deadline_str.replace("Z", "+00:00")
+                        str(deadline_str).replace("Z", "+00:00")
                     )
+                    if deadline.tzinfo is None:
+                        deadline = deadline.replace(tzinfo=timezone.utc)
                     now = datetime.now(timezone.utc)
                     diff = deadline - now
                     if diff.total_seconds() < 0:
@@ -880,29 +911,19 @@ async def get_telemetry(session_id: Optional[str] = Query(None)):
                     else:
                         hours = int(diff.total_seconds() // 3600)
                         mins = int((diff.total_seconds() % 3600) // 60)
-                        if hours > 0:
-                            time_left = f"{hours}h {mins}m left"
-                        else:
-                            time_left = f"{mins}m left"
+                        time_left = f"{hours}h {mins}m left" if hours > 0 else f"{mins}m left"
                 except Exception:
                     time_left = "Approaching deadline"
-            progress = active_task.get("progress", 0.0)
+            progress = max(0.0, min(as_float(active_task.get("progress"), 0.0), 1.0))
             active_task_payload = {
-                "title": active_task.get("description", "Active Task Pipeline"),
+                "title": active_task.get("description") or active_task.get("name") or "Active Task",
                 "timeLeft": time_left,
                 "completionPct": int(progress * 100),
                 "totalSegments": 5,
                 "activeSegments": int(progress * 5),
-                "checklist": active_task.get("checklist")
-                or [
-                    {"name": "Understand requirements", "completed": progress >= 0.25},
-                    {"name": "Draft implementation", "completed": progress >= 0.5},
-                    {"name": "Refine and integrate", "completed": progress >= 0.75},
-                    {"name": "Final review", "completed": progress >= 0.95},
-                ],
+                "checklist": active_task.get("checklist") or [],
             }
 
-        # Map media handoff
         media_handoff_payload = None
         last_phone_media = (
             getattr(orchestrator, "last_phone_media", None) if orchestrator else None
@@ -912,12 +933,11 @@ async def get_telemetry(session_id: Optional[str] = Query(None)):
                 "provider": last_phone_media.get("provider", "youtube"),
                 "video_id": last_phone_media.get("video_id", ""),
                 "title": last_phone_media.get("title", "YouTube Video"),
-                "playback_timestamp_seconds": int(
-                    last_phone_media.get("playback_timestamp_seconds", 0)
+                "playback_timestamp_seconds": as_int(
+                    last_phone_media.get("playback_timestamp_seconds"), 0
                 ),
             }
 
-        # Map active reading (page handoff from phone)
         active_reading_payload = None
         last_phone_page = (
             getattr(orchestrator, "last_phone_page", None) if orchestrator else None
@@ -926,14 +946,13 @@ async def get_telemetry(session_id: Optional[str] = Query(None)):
             active_reading_payload = {
                 "title": last_phone_page.get("title", "Active Webpage"),
                 "timeLabel": "Resume reading",
-                "completionPct": 50,
+                "completionPct": last_phone_page.get("completionPct"),
                 "url": last_phone_page.get("url", ""),
             }
 
-        # Format recent apps list from history with relative times
         recent_apps = []
-        for app in recent_apps_history:
-            elapsed = int(time.time() - app["timestamp"])
+        for recent_app in recent_apps_history:
+            elapsed = int(time.time() - recent_app["timestamp"])
             if elapsed < 60:
                 time_str = "Just now"
             elif elapsed < 3600:
@@ -942,22 +961,22 @@ async def get_telemetry(session_id: Optional[str] = Query(None)):
                 time_str = f"{elapsed // 3600}h ago"
             recent_apps.append(
                 {
-                    "name": app["name"],
-                    "icon": app["icon"],
+                    "name": recent_app["name"],
+                    "icon": recent_app["icon"],
                     "time": time_str,
-                    "color": app["color"],
+                    "color": recent_app["color"],
                 }
             )
 
-        # Format recent tabs
-        recent_tabs = []
-        for tab in recent_tabs_history:
-            recent_tabs.append(
-                {"title": tab["title"], "url": tab["url"], "link": tab["link"]}
-            )
+        recent_tabs = [
+            {"title": tab["title"], "url": tab["url"], "link": tab["link"]}
+            for tab in recent_tabs_history
+        ]
 
-        payload = {
-            "stressScore": int(user_state.get("stress_score", 42)),
+        return {
+            "stressScore": int(user_state["stress_score"])
+            if "stress_score" in user_state and user_state["stress_score"] is not None
+            else None,
             "focusEfficiency": focus_efficiency,
             "activeTask": active_task_payload,
             "mediaHandoff": media_handoff_payload,
@@ -966,75 +985,68 @@ async def get_telemetry(session_id: Optional[str] = Query(None)):
             "recentApps": recent_apps,
             "recentTabs": recent_tabs,
         }
-        return payload
-    else:
-        return {
-            "stressScore": 42,
-            "focusEfficiency": 100,
-            "activeTask": None,
-            "mediaHandoff": None,
-            "activeReading": None,
-            "pendingStates": [],
-            "recentApps": [],
-            "recentTabs": [],
-        }
+
+    return {
+        "stressScore": None,
+        "focusEfficiency": None,
+        "activeTask": None,
+        "mediaHandoff": None,
+        "activeReading": None,
+        "pendingStates": [],
+        "recentApps": [],
+        "recentTabs": [],
+    }
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# WebSocket — Android
-# ──────────────────────────────────────────────────────────────────────────────
-# Inactivity summary generation helper
+# Inactivity summary helper
 # ──────────────────────────────────────────────────────────────────────────────
 
 
 async def execute_hub_context_summary_generation(raw_payload: str) -> str:
-    """
-    Run Ollama to summarize the batch of notifications missed during inactivity.
-    If Ollama is not running/unreachable, falls back to a rule-based summary helper.
-    """
-    import httpx
+    """Summarize missed notifications, checking crisis language before any LLM call."""
+    if detect_crisis(raw_payload):
+        return HELPLINE_MESSAGE
 
     system_prompt = (
         "You are FRIDAY, an empathetic AI assistant. "
         "The user has been away from their device. Below is a batch of notifications they missed. "
         "Summarize these notifications in a single concise, friendly, and structured sentence or two. "
-        "Format it nicely and highlight any critical action items or key updates. "
-        "Do not repeat details if they are not important."
+        "Highlight any critical action items or key updates."
     )
     user_prompt = f"Missed notifications:\n{raw_payload}"
 
     try:
-        async with httpx.AsyncClient(timeout=settings.LLM_TIMEOUT) as client:
-            resp = await client.post(
-                f"{settings.OLLAMA_BASE_URL}/api/generate",
-                json={
-                    "model": settings.PRIMARY_LLM_MODEL,
-                    "prompt": f"<system>{system_prompt}</system>\n{user_prompt}",
-                    "stream": False,
-                    "options": {"temperature": 0.5, "num_predict": 120},
-                },
-            )
-            resp.raise_for_status()
-            summary = resp.json().get("response", "").strip()
-            if summary:
-                return summary
-    except Exception as e:
-        logger.warning(
-            f"Ollama digest generation failed: {e}. Using local rule-based fallback."
-        )
+        async with shared_state.get_ollama_lock():
+            async with httpx.AsyncClient(timeout=settings.LLM_TIMEOUT) as client:
+                resp = await client.post(
+                    f"{settings.OLLAMA_BASE_URL}/api/generate",
+                    json={
+                        "model": settings.PRIMARY_LLM_MODEL,
+                        "prompt": f"<system>{system_prompt}</system>\n{user_prompt}",
+                        "stream": False,
+                        "options": {"temperature": 0.5, "num_predict": 120},
+                    },
+                )
+                resp.raise_for_status()
+                summary = resp.json().get("response", "").strip()
+                if summary:
+                    return summary
+    except Exception as exc:
+        logger.warning("Ollama digest generation failed: %s. Using rule-based fallback.", exc)
 
-    # Rule-based fallback summary logic
     lines = [line.strip() for line in raw_payload.split("\n") if line.strip()]
     if not lines:
         return "You had no notifications during this period of inactivity."
 
-    app_counts = {}
+    app_counts: dict[str, int] = {}
     for line in lines:
         if line.startswith("[App: ") and "]" in line:
-            app_name = line.split("]")[0].replace("[App: ", "")
-            # Get simpler app name
-            app_name = app_name.split(".")[-1]
+            app_name = line.split("]")[0].replace("[App: ", "").split(".")[-1]
             app_counts[app_name] = app_counts.get(app_name, 0) + 1
+
+    if not app_counts:
+        return f"While you were away, you missed {len(lines)} updates."
 
     summary_parts = [f"{count} from {app}" for app, count in app_counts.items()]
     return (
@@ -1045,113 +1057,152 @@ async def execute_hub_context_summary_generation(raw_payload: str) -> str:
 
 
 # ──────────────────────────────────────────────────────────────────────────────
+# WebSocket — Android
+# ──────────────────────────────────────────────────────────────────────────────
 
 
 @app.websocket("/ws/android")
 async def android_ws(websocket: WebSocket):
-    """
-    Persistent WebSocket for Android sensor stream.
-
-    Protocol:
-      Android → Backend : JSON ContextObject (every 15 s or on event)
-      Backend → Android : JSON response/action card
-      Backend → Android : ACK every 100 messages
-    """
+    """Persistent WebSocket for Android sensor stream."""
     await websocket.accept()
+    if settings.hmac_secret_is_default and not _is_local_connection(websocket):
+        logger.warning(
+            "Rejected LAN Android connection: FRIDAY_HMAC_SECRET is still the public default. "
+            "Set a random secret on the hub and enter it in the Android app (Settings > Hub secret)."
+        )
+        try:
+            await websocket.send_json({"error": "hub_secret_not_configured"})
+        finally:
+            await websocket.close(code=1008)
+        return
     device_id = None
     msg_counter = 0
+    ws_authenticated = not settings.ENFORCE_HMAC or _verify_auth_headers(websocket)
 
-    logger.info("Android WebSocket connected")
+    logger.info("Android WebSocket connected (preauth=%s)", ws_authenticated)
 
-    # On connect: send enriched LAPTOP_STATUS with last 3 recent_tabs so phone
-    # immediately knows what the user left open on the laptop (device switch moment).
     try:
         await websocket.send_json(
             {
                 "type": "LAPTOP_STATUS",
                 "laptop_active": len(laptop_connections) > 0,
-                "recent_tabs": [
-                    {"title": tab["title"], "url": tab["url"], "link": tab["link"]}
-                    for tab in recent_tabs_history[:3]
-                ],
+                "recent_tabs": (
+                    [
+                        {"title": tab["title"], "url": tab["url"], "link": tab["link"]}
+                        for tab in recent_tabs_history[:3]
+                    ]
+                    if ws_authenticated
+                    else []
+                ),
                 "timestamp": int(time.time() * 1000),
             }
         )
     except Exception:
         pass
 
-    # If laptop has leftover media/page, push the handoff notification immediately
-    # so Android can surface it as a device-switch continuity alert.
-    lm = getattr(orchestrator, "last_laptop_media", None) if orchestrator else None
-    lp = getattr(orchestrator, "last_laptop_page", None) if orchestrator else None
-    if lm or lp:
-        try:
-            await push_laptop_leftover_notification("connecting_device", websocket)
-        except Exception as e:
-            logger.warning(f"Failed to push leftover on connect: {e}")
+    if ws_authenticated:
+        lm = getattr(orchestrator, "last_laptop_media", None) if orchestrator else None
+        lp = getattr(orchestrator, "last_laptop_page", None) if orchestrator else None
+        if lm or lp:
+            try:
+                await push_laptop_leftover_notification("connecting_device", websocket)
+            except Exception as exc:
+                logger.warning("Failed to push leftover on connect: %s", exc)
 
     try:
         while True:
             raw = await asyncio.wait_for(websocket.receive_text(), timeout=60.0)
-            payload_bytes = raw.encode()
 
-            # Parse
             try:
                 data = json.loads(raw)
             except json.JSONDecodeError:
                 await websocket.send_json({"error": "invalid JSON"})
                 continue
 
-            # ── Handle feedback messages from Android RLHF ──
+            if not isinstance(data, dict):
+                await websocket.send_json({"error": "JSON payload must be an object"})
+                continue
+
+            # Authenticate incoming frames before inspecting/acting on any message type.
+            sig = data.pop("hmac_signature", None)
+            if settings.ENFORCE_HMAC:
+                if isinstance(sig, str) and sig:
+                    canonical_ascii = json.dumps(
+                        data, sort_keys=True, separators=(",", ":")
+                    ).encode("utf-8")
+                    canonical_utf8 = json.dumps(
+                        data, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+                    ).encode("utf-8")
+                    if not (verify_hmac(canonical_ascii, sig) or verify_hmac(canonical_utf8, sig)):
+                        await websocket.send_json({"error": "HMAC verification failed"})
+                        continue
+                    if not ws_authenticated:
+                        ws_authenticated = True
+                        try:
+                            await websocket.send_json(
+                                {
+                                    "type": "LAPTOP_STATUS",
+                                    "laptop_active": len(laptop_connections) > 0,
+                                    "recent_tabs": [
+                                        {"title": tab["title"], "url": tab["url"], "link": tab["link"]}
+                                        for tab in recent_tabs_history[:3]
+                                    ],
+                                    "timestamp": int(time.time() * 1000),
+                                }
+                            )
+                        except Exception:
+                            pass
+                elif not ws_authenticated:
+                    await websocket.send_json({"error": "HMAC signature required"})
+                    continue
+
             msg_type = data.get("type", "")
             if msg_type == "feedback":
                 action_id = data.get("action_id")
-                user_reaction = data.get(
-                    "user_reaction"
-                )  # helpful / dismissed / ignored
-                if action_id and user_reaction and orchestrator:
+                user_reaction = data.get("user_reaction")
+                if isinstance(action_id, str) and action_id and isinstance(user_reaction, str) and user_reaction and orchestrator:
                     await orchestrator.record_feedback(
                         action_id=action_id, reaction=user_reaction
                     )
-                    logger.info(f"Android RLHF feedback: {action_id} → {user_reaction}")
+                    logger.info("Android RLHF feedback: %s → %s", action_id, user_reaction)
 
                     if action_id.startswith("act_media_handoff"):
-                        for sid, ctx in list(latest_contexts.items()):
-                            sensor = ctx.get("sensor_data", {})
-                            sensor["active_media"] = None
+                        for _, ctx in list(latest_contexts.items()):
+                            (ctx.get("sensor_data") or {})["active_media"] = None
                         if getattr(orchestrator, "last_laptop_media", None):
                             orchestrator.last_laptop_media = None
+                        if db:
+                            await asyncio.to_thread(db.clear_active_field_in_snapshots, "active_media")
                     elif action_id.startswith("act_page_handoff"):
-                        for sid, ctx in list(latest_contexts.items()):
-                            sensor = ctx.get("sensor_data", {})
-                            sensor["active_page"] = None
+                        for _, ctx in list(latest_contexts.items()):
+                            (ctx.get("sensor_data") or {})["active_page"] = None
                         if getattr(orchestrator, "last_laptop_page", None):
                             orchestrator.last_laptop_page = None
+                        if db:
+                            await asyncio.to_thread(db.clear_active_field_in_snapshots, "active_page")
                 continue
 
             if msg_type == "LIVE_TRACKER_SIGNAL":
-                logger.info(
-                    f"Live tracker update: app={data.get('package_id')} title={data.get('title')}"
-                )
+                logger.info("Live tracker update received for app=%s", data.get("package_id"))
                 continue
 
             if msg_type == "BATCH_SUMMARY_REQUEST":
-                raw_payload = data.get("raw_payload", "")
-                logger.info(
-                    f"Batch summary request received. Length={len(raw_payload)}"
+                raw_payload = data.get("raw_payload")
+                safe_payload = raw_payload if isinstance(raw_payload, str) else ""
+                logger.info("Batch summary request received (length=%d)", len(safe_payload))
+                summary = await execute_hub_context_summary_generation(safe_payload)
+                await websocket.send_json(
+                    {
+                        "type": "INACTIVITY_DIGEST_RESPONSE",
+                        "summary": summary,
+                    }
                 )
-                summary = await execute_hub_context_summary_generation(raw_payload)
-                response_frame = {
-                    "type": "INACTIVITY_DIGEST_RESPONSE",
-                    "summary": summary,
-                }
-                await websocket.send_json(response_frame)
                 continue
 
             if msg_type == "sync_request":
                 logger.info("Sync request received from Android app")
-                lm = getattr(orchestrator, "last_laptop_media", None)
-                lp = getattr(orchestrator, "last_laptop_page", None)
+                lm = getattr(orchestrator, "last_laptop_media", None) if orchestrator else None
+                lp = getattr(orchestrator, "last_laptop_page", None) if orchestrator else None
 
                 tasks = []
                 if lm:
@@ -1162,78 +1213,63 @@ async def android_ws(websocket: WebSocket):
                 if tasks:
                     tasks.sort(key=lambda x: x[0], reverse=True)
                     most_recent = tasks[0]
-
                     if most_recent[1] == "media":
                         lm = most_recent[2]
                         try:
-                            payload = {
-                                "type": "MEDIA_HANDOFF",
-                                "action_id": f"act_media_handoff_{int(time.time())}",
-                                "message": f"Resume watching: {lm.get('title')}",
-                                "agent": "Continuity",
-                                "score": 95.0,
-                                "provider": "youtube",
-                                "video_id": lm.get("video_id", ""),
-                                "playback_timestamp_seconds": lm.get(
-                                    "playback_timestamp_seconds", 0
-                                ),
-                                "timestamp": int(time.time() * 1000),
-                            }
-                            await websocket.send_json(payload)
-                            logger.info(
-                                "Sent last laptop media to Android sync request (most recent)"
+                            await websocket.send_json(
+                                {
+                                    "type": "MEDIA_HANDOFF",
+                                    "action_id": f"act_media_handoff_{int(time.time())}",
+                                    "message": f"Resume watching: {lm.get('title')}",
+                                    "agent": "Continuity",
+                                    "score": 95.0,
+                                    "provider": "youtube",
+                                    "video_id": lm.get("video_id", ""),
+                                    "playback_timestamp_seconds": lm.get(
+                                        "playback_timestamp_seconds", 0
+                                    ),
+                                    "timestamp": int(time.time() * 1000),
+                                }
                             )
-                        except Exception as e:
-                            logger.warning(
-                                f"Failed to send media handoff during sync: {e}"
-                            )
+                        except Exception as exc:
+                            logger.warning("Failed to send media handoff during sync: %s", exc)
                     else:
                         lp = most_recent[2]
                         try:
-                            payload = {
-                                "type": "PAGE_HANDOFF",
-                                "action_id": f"act_page_handoff_{int(time.time())}",
-                                "message": f"Resume reading: {lp.get('title')}",
-                                "agent": "Continuity",
-                                "score": 95.0,
-                                "url": lp.get("url", ""),
-                                "timestamp": int(time.time() * 1000),
-                            }
-                            await websocket.send_json(payload)
-                            logger.info(
-                                "Sent last laptop page to Android sync request (most recent)"
+                            await websocket.send_json(
+                                {
+                                    "type": "PAGE_HANDOFF",
+                                    "action_id": f"act_page_handoff_{int(time.time())}",
+                                    "message": f"Resume reading: {lp.get('title')}",
+                                    "agent": "Continuity",
+                                    "score": 95.0,
+                                    "url": lp.get("url", ""),
+                                    "timestamp": int(time.time() * 1000),
+                                }
                             )
-                        except Exception as e:
-                            logger.warning(
-                                f"Failed to send page handoff during sync: {e}"
-                            )
+                        except Exception as exc:
+                            logger.warning("Failed to send page handoff during sync: %s", exc)
                 continue
 
-            # ── Handle individual sensor events (not full ContextObjects) ──
-            # The Android side also sends raw events like app_switch,
-            # typing_metrics, notification. Log them but don't orchestrate.
             if msg_type in (
                 "app_switch",
                 "typing_metrics",
                 "notification",
                 "biometric_baseline",
             ):
-                logger.debug(f"Individual sensor event received: {msg_type}")
                 if msg_type == "app_switch":
                     package_name = data.get("package_name") or data.get("package_id")
                     if package_name:
                         update_recent_apps(package_name)
                 continue
 
-            # ── Handle AMBIENT_CONTEXT_UPDATE (lightweight state heartbeat) ──
             if msg_type == "AMBIENT_CONTEXT_UPDATE":
                 payload = data.get("payload", {})
+                if not isinstance(payload, dict):
+                    continue
                 active_app = payload.get("active_app", "")
-                device_state = payload.get("device_state", "ACTIVE")
-                logger.debug(f"Ambient context: app={active_app}, state={device_state}")
                 if active_app:
                     update_recent_apps(active_app)
-                # Persist as a lightweight snapshot so disconnect handler can read it
                 if db and device_id:
                     ambient_snapshot = {
                         "metadata": {
@@ -1250,17 +1286,18 @@ async def android_ws(websocket: WebSocket):
                     )
                 continue
 
-            # HMAC verification (optional; skip if sig absent for dev)
-            sig = data.pop("hmac_signature", None)
-            if settings.ENFORCE_HMAC and sig:
-                if not verify_hmac(payload_bytes, sig):
-                    await websocket.send_json({"error": "HMAC verification failed"})
-                    continue
+            if msg_type == "ML_SAMPLES_SYNC":
+                ack = await asyncio.to_thread(_handle_ml_sync, data)
+                await websocket.send_json(ack)
+                if ack.get("ids"):
+                    update = await asyncio.to_thread(_maybe_retrain, data.get("device_id"))
+                    if update:
+                        await websocket.send_json(update)
+                continue
 
-            # Validate ContextObject schema
             ok, reason = validate_context_object(data)
             if not ok:
-                logger.debug(f"Non-ContextObject message skipped: {reason}")
+                logger.debug("Non-ContextObject message skipped: %s", reason)
                 continue
 
             device_id = data["metadata"]["device_id"]
@@ -1270,29 +1307,29 @@ async def android_ws(websocket: WebSocket):
             prev_context = latest_contexts.get(session_id)
             latest_contexts[session_id] = data
 
-            # Persist incoming context snapshot to SQLite
             if db:
-                import json as _json
+                await asyncio.to_thread(
+                    db.save_context_snapshot, session_id, json.dumps(data), time.time()
+                )
 
-                db.save_context_snapshot(session_id, _json.dumps(data), time.time())
+            assessment = await asyncio.to_thread(_hub_assessment, device_id, data.get("user_state") or {})
+            if assessment:
+                await websocket.send_json(assessment)
 
-            # Extract focused app and active page/media from the context to keep recent histories up-to-date
-            sensor = data.get("sensor_data", {})
+            sensor = data.get("sensor_data") or {}
             focused_app = sensor.get("focused_app")
             if focused_app:
-                update_recent_apps(focused_app)
+                await asyncio.to_thread(update_recent_apps, focused_app)
             active_page = sensor.get("active_page")
-            if active_page:
-                update_recent_tabs(active_page.get("title"), active_page.get("url"))
+            if isinstance(active_page, dict):
+                await asyncio.to_thread(update_recent_tabs, active_page.get("title"), active_page.get("url"))
                 if orchestrator:
                     orchestrator.last_phone_page = active_page
             active_media = sensor.get("active_media")
-            if active_media:
-                if orchestrator:
-                    orchestrator.last_phone_media = active_media
+            if isinstance(active_media, dict) and orchestrator:
+                orchestrator.last_phone_media = active_media
 
-            # Notify all connected laptops to refresh their UI
-            for l_sid, l_ws in list(laptop_connections.items()):
+            for _, l_ws in list(laptop_connections.items()):
                 try:
                     await l_ws.send_json(
                         {
@@ -1303,37 +1340,32 @@ async def android_ws(websocket: WebSocket):
                 except Exception:
                     pass
 
-            prev_sensor = prev_context.get("sensor_data", {}) if prev_context else {}
+            prev_sensor = (prev_context.get("sensor_data") or {}) if prev_context else {}
             prev_page = prev_sensor.get("active_page")
-
-            # Transition: left a page on phone
-            if prev_page and not active_page:
+            if isinstance(prev_page, dict) and not active_page:
                 title = prev_page.get("title", "Active Page")
                 url = prev_page.get("url", "")
                 action_id = f"act_page_handoff_{int(time.time())}"
-                logger.info(f"Phone left page: {title} -> Pushing handoff to laptops")
+                logger.info("Phone left page -> pushing handoff to laptops")
                 for l_sid, l_ws in list(laptop_connections.items()):
                     try:
-                        payload = {
-                            "type": "SHOW_CONTINUITY",
-                            "action_id": action_id,
-                            "url": url,
-                            "content": {
-                                "title": "Leftover Task on Phone",
-                                "message": f"Resume reading: {title}",
-                            },
-                            "timestamp": int(time.time() * 1000),
-                        }
-                        await l_ws.send_json(payload)
-                    except Exception as e:
-                        logger.warning(
-                            f"Failed to push page handoff to laptop {l_sid}: {e}"
+                        await l_ws.send_json(
+                            {
+                                "type": "SHOW_CONTINUITY",
+                                "action_id": action_id,
+                                "url": url,
+                                "content": {
+                                    "title": "Leftover Task on Phone",
+                                    "message": f"Resume reading: {title}",
+                                },
+                                "timestamp": int(time.time() * 1000),
+                            }
                         )
+                    except Exception as exc:
+                        logger.warning("Failed to push page handoff to laptop %s: %s", l_sid, exc)
 
-            # Transition: left a video/media on phone
             prev_media = prev_sensor.get("active_media")
-            active_media = sensor.get("active_media")
-            if prev_media and not active_media:
+            if isinstance(prev_media, dict) and not active_media:
                 title = prev_media.get("title", "Active Video")
                 vid = prev_media.get("video_id", "")
                 playback_time = prev_media.get("playback_timestamp_seconds", 0)
@@ -1343,56 +1375,53 @@ async def android_ws(websocket: WebSocket):
                     else "https://www.youtube.com"
                 )
                 action_id = f"act_media_handoff_{int(time.time())}"
-                logger.info(f"Phone left media: {title} -> Pushing handoff to laptops")
+                logger.info("Phone left media -> pushing handoff to laptops")
                 for l_sid, l_ws in list(laptop_connections.items()):
                     try:
-                        payload = {
-                            "type": "SHOW_CONTINUITY",
-                            "action_id": action_id,
-                            "url": url,
-                            "content": {
-                                "title": "Leftover Video on Phone",
-                                "message": f"Resume watching: {title}",
-                            },
-                            "timestamp": int(time.time() * 1000),
-                        }
-                        await l_ws.send_json(payload)
-                    except Exception as e:
-                        logger.warning(
-                            f"Failed to push media handoff to laptop {l_sid}: {e}"
+                        await l_ws.send_json(
+                            {
+                                "type": "SHOW_CONTINUITY",
+                                "action_id": action_id,
+                                "url": url,
+                                "content": {
+                                    "title": "Leftover Video on Phone",
+                                    "message": f"Resume watching: {title}",
+                                },
+                                "timestamp": int(time.time() * 1000),
+                            }
                         )
+                    except Exception as exc:
+                        logger.warning("Failed to push media handoff to laptop %s: %s", l_sid, exc)
 
-            # Track offline replays
-            is_offline_replay = data.get("is_offline_replay", False)
+            is_offline_replay = bool(data.get("is_offline_replay", False))
 
-            # Log receipt
-            db.log_session_event(
-                session_id=session_id,
-                device_id=device_id,
-                event_type="context_received",
-                is_offline=is_offline_replay,
-                latency_ms=0,
-            )
+            if db:
+                await asyncio.to_thread(
+                    db.log_session_event,
+                    session_id=session_id,
+                    device_id=device_id,
+                    event_type="context_received",
+                    is_offline=is_offline_replay,
+                    latency_ms=0,
+                )
 
-            # Orchestrate
             t0 = time.time()
-            response = await orchestrator.process(data)
+            response = await orchestrator.process(data) if orchestrator else None
             latency = int((time.time() - t0) * 1000)
 
-            # Update latency in session log
-            db.log_session_event(
-                session_id=data["metadata"]["session_id"],
-                device_id=device_id,
-                event_type="response_sent",
-                is_offline=False,
-                latency_ms=latency,
-            )
+            if db and not is_offline_replay:
+                await asyncio.to_thread(
+                    db.log_session_event,
+                    session_id=session_id,
+                    device_id=device_id,
+                    event_type="response_sent",
+                    is_offline=False,
+                    latency_ms=latency,
+                )
 
-            # Deliver response to Android
             if response:
                 await websocket.send_json(response)
 
-            # ACK every 100 messages
             msg_counter += 1
             if msg_counter % 100 == 0:
                 await websocket.send_json({"type": "ACK", "count": msg_counter})
@@ -1400,13 +1429,15 @@ async def android_ws(websocket: WebSocket):
     except asyncio.TimeoutError:
         logger.warning("Android connection timed out (no heartbeat for 60 s)")
     except WebSocketDisconnect:
-        logger.info(f"Android disconnected: {device_id}")
+        logger.info("Android disconnected: %s", device_id)
     except Exception as exc:
-        logger.exception(f"Android WS error: {exc}")
+        logger.exception("Android WS error: %s", exc)
     finally:
         if device_id:
-            await handle_device_disconnect(device_id)
-            await conn_mgr.remove_android(device_id)
+            removed = await conn_mgr.remove_android(device_id, expected_ws=websocket)
+            if removed:
+                conn_mgr.last_notified_laptop_by_device.pop(device_id, None)
+                await handle_device_disconnect(device_id)
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -1416,119 +1447,157 @@ async def android_ws(websocket: WebSocket):
 
 @app.websocket("/ws/laptop")
 async def laptop_ws(websocket: WebSocket):
-    """
-    Persistent WebSocket for Laptop (Chrome Extension) UI stream.
+    """Persistent WebSocket for Laptop Chrome Extension (local hub only)."""
+    if not _is_local_connection(websocket) or not _is_allowed_ws_origin(
+        websocket.headers.get("origin")
+    ):
+        await websocket.close(code=1008, reason="Laptop socket restricted to local extension")
+        return
 
-    Protocol:
-      Backend  → Laptop : UICommand JSON (SHOW_CONTINUITY / SHOW_TOAST / …)
-      Laptop   → Backend: user reaction JSON
-    """
     await websocket.accept()
     session_id = None
     logger.info("Laptop WebSocket connected")
 
     try:
-        # First message from laptop must identify its session
         raw = await asyncio.wait_for(websocket.receive_text(), timeout=30.0)
-        data = json.loads(raw)
-        session_id = data.get("session_id")
-        if not session_id:
-            session_id = f"laptop_{int(time.time())}"
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            await websocket.send_json({"error": "invalid JSON"})
+            await websocket.close(code=1003, reason="Invalid JSON registration")
+            return
+
+        if not isinstance(data, dict):
+            await websocket.send_json({"error": "Registration must be a JSON object"})
+            await websocket.close(code=1003, reason="Invalid registration")
+            return
+
+        session_id = data.get("session_id") or f"laptop_{int(time.time())}"
         await conn_mgr.add_laptop(session_id, websocket)
-        logger.info(f"Laptop registered session: {session_id}")
+        logger.info("Laptop registered session: %s", session_id)
         await websocket.send_json({"type": "REGISTERED", "session_id": session_id})
         await broadcast_laptop_status()
 
         while True:
             raw = await asyncio.wait_for(websocket.receive_text(), timeout=120.0)
-            reaction = json.loads(raw)
+            try:
+                reaction = json.loads(raw)
+            except json.JSONDecodeError:
+                await websocket.send_json({"error": "invalid JSON"})
+                continue
 
-            # Handle telemetry updates from laptop
+            if not isinstance(reaction, dict):
+                continue
+
             msg_type = reaction.get("type")
+            if msg_type == "PING":
+                await websocket.send_json({"type": "PONG", "timestamp": int(time.time() * 1000)})
+                continue
+
             if msg_type == "LAPTOP_MEDIA_UPDATE":
                 active_media = reaction.get("active_media")
-                if active_media:
+                if isinstance(active_media, dict) and orchestrator:
                     orchestrator.last_laptop_media = active_media
-                    logger.info(f"Updated last laptop media: {active_media}")
+                    logger.info("Updated last laptop media state")
 
             elif msg_type == "LAPTOP_PAGE_UPDATE":
                 active_page = reaction.get("active_page")
-                if active_page:
+                if isinstance(active_page, dict) and orchestrator:
                     orchestrator.last_laptop_page = active_page
-                    logger.info(f"Updated last laptop page: {active_page}")
+                    logger.info("Updated last laptop page state")
 
             elif msg_type == "USER_FEEDBACK_LOOP":
                 event_name = reaction.get("event")
                 metadata = reaction.get("metadata") or {}
-                logger.info(
-                    f"User feedback loop: event={event_name}, metadata={metadata}"
-                )
+                logger.info("User feedback loop: event=%s", event_name)
 
                 if event_name == "MEDIA_HANDOFF_EXECUTED":
                     vid = metadata.get("video_id")
-                    for sid, ctx in list(latest_contexts.items()):
-                        sensor = ctx.get("sensor_data", {})
+                    for _, ctx in list(latest_contexts.items()):
+                        sensor = ctx.get("sensor_data") or {}
                         am = sensor.get("active_media")
                         if am and am.get("video_id") == vid:
                             sensor["active_media"] = None
                     if (
-                        getattr(orchestrator, "last_laptop_media", None)
+                        orchestrator
+                        and getattr(orchestrator, "last_laptop_media", None)
                         and orchestrator.last_laptop_media.get("video_id") == vid
                     ):
                         orchestrator.last_laptop_media = None
                     if (
-                        getattr(orchestrator, "last_phone_media", None)
+                        orchestrator
+                        and getattr(orchestrator, "last_phone_media", None)
                         and orchestrator.last_phone_media.get("video_id") == vid
                     ):
                         orchestrator.last_phone_media = None
+                    if db:
+                        await asyncio.to_thread(db.clear_active_field_in_snapshots, "active_media")
 
                 elif event_name == "PAGE_HANDOFF_EXECUTED":
                     url = metadata.get("url")
-                    for sid, ctx in list(latest_contexts.items()):
-                        sensor = ctx.get("sensor_data", {})
+                    for _, ctx in list(latest_contexts.items()):
+                        sensor = ctx.get("sensor_data") or {}
                         ap = sensor.get("active_page")
                         if ap and ap.get("url") == url:
                             sensor["active_page"] = None
                     if (
-                        getattr(orchestrator, "last_laptop_page", None)
+                        orchestrator
+                        and getattr(orchestrator, "last_laptop_page", None)
                         and orchestrator.last_laptop_page.get("url") == url
                     ):
                         orchestrator.last_laptop_page = None
                     if (
-                        getattr(orchestrator, "last_phone_page", None)
+                        orchestrator
+                        and getattr(orchestrator, "last_phone_page", None)
                         and orchestrator.last_phone_page.get("url") == url
                     ):
                         orchestrator.last_phone_page = None
+                    if db:
+                        await asyncio.to_thread(db.clear_active_field_in_snapshots, "active_page")
 
-            # Handle user feedback / RLHF
+                elif event_name in {
+                    "HANDOFF_ITEM_RESTORED",
+                    "HANDOFF_ALL_RESTORED",
+                    "HANDOFF_DISMISSED",
+                    "HANDOFF_IGNORED",
+                }:
+                    if db:
+                        await asyncio.to_thread(db.resolve_pending_handoffs)
+                        if event_name in {"HANDOFF_ALL_RESTORED", "HANDOFF_DISMISSED"}:
+                            await asyncio.to_thread(db.clear_active_field_in_snapshots, "active_page")
+                            await asyncio.to_thread(db.clear_active_field_in_snapshots, "active_media")
+                    if orchestrator and event_name in {"HANDOFF_ALL_RESTORED", "HANDOFF_DISMISSED"}:
+                        orchestrator.last_phone_page = None
+                        orchestrator.last_phone_media = None
+
             action_id = reaction.get("action_id")
-            user_reaction = reaction.get(
-                "user_reaction"
-            )  # helpful / dismissed / ignored
-
-            if action_id and user_reaction:
+            user_reaction = reaction.get("user_reaction")
+            if isinstance(action_id, str) and action_id and isinstance(user_reaction, str) and user_reaction and orchestrator:
                 await orchestrator.record_feedback(
                     action_id=action_id, reaction=user_reaction
                 )
-                logger.info(f"Feedback recorded: {action_id} → {user_reaction}")
-
-                # Clear active phone tasks on reaction
-                if action_id.startswith("act_media_handoff"):
-                    if getattr(orchestrator, "last_phone_media", None):
-                        orchestrator.last_phone_media = None
-                elif action_id.startswith("act_page_handoff"):
-                    if getattr(orchestrator, "last_phone_page", None):
-                        orchestrator.last_phone_page = None
+                if action_id.startswith("act_media_handoff") and getattr(
+                    orchestrator, "last_phone_media", None
+                ):
+                    orchestrator.last_phone_media = None
+                    if db:
+                        await asyncio.to_thread(db.clear_active_field_in_snapshots, "active_media")
+                elif action_id.startswith("act_page_handoff") and getattr(
+                    orchestrator, "last_phone_page", None
+                ):
+                    orchestrator.last_phone_page = None
+                    if db:
+                        await asyncio.to_thread(db.clear_active_field_in_snapshots, "active_page")
 
     except asyncio.TimeoutError:
-        logger.warning(f"Laptop connection timed out: {session_id}")
+        logger.warning("Laptop connection timed out: %s", session_id)
     except WebSocketDisconnect:
-        logger.info(f"Laptop disconnected: {session_id}")
+        logger.info("Laptop disconnected: %s", session_id)
     except Exception as exc:
-        logger.exception(f"Laptop WS error: {exc}")
+        logger.exception("Laptop WS error: %s", exc)
     finally:
         if session_id:
-            await conn_mgr.remove_laptop(session_id)
+            await conn_mgr.remove_laptop(session_id, expected_ws=websocket)
             await broadcast_laptop_status()
 
 
@@ -1539,62 +1608,62 @@ async def laptop_ws(websocket: WebSocket):
 
 @app.websocket("/ws/voice")
 async def voice_ws(websocket: WebSocket):
-    """
-    WebSocket endpoint for streaming voice audio from Android.
+    """WebSocket endpoint for streaming voice audio or text queries from local/authenticated clients."""
+    if not _is_authorized_voice_conn(websocket):
+        await websocket.close(code=1008, reason="Voice socket requires local or authenticated client")
+        return
 
-    Protocol:
-      Android → Backend : Binary audio frames (raw bytes)
-      Android → Backend : JSON control messages:
-        {"type": "voice_start", "format": "amr"} — begin recording
-        {"type": "voice_end"}                     — finish recording, trigger transcription
-      Backend → Android : JSON transcription result:
-        {"type": "VOICE_TRANSCRIPTION", "text": "...", "duration_ms": 123}
-    """
     await websocket.accept()
     logger.info("Voice WebSocket connected")
 
-    if voice_agent is None:
-        await websocket.send_json(
-            {"type": "VOICE_ERROR", "error": "Voice transcription unavailable"}
-        )
-        await websocket.close(1011, "VoiceAgent not initialized")
-        return
-
     audio_buffer = bytearray()
     source_format = "wav"
+    max_bytes = settings.MAX_VOICE_AUDIO_BYTES
 
     try:
         while True:
-            message = await websocket.receive()
+            message = await asyncio.wait_for(websocket.receive(), timeout=60.0)
 
             if message.get("type") == "websocket.disconnect":
                 logger.info("Voice WebSocket client disconnected cleanly")
                 break
 
             if "bytes" in message and message["bytes"]:
-                # Binary frame: accumulate audio data
-                audio_buffer.extend(message["bytes"])
+                chunk = message["bytes"]
+                if len(audio_buffer) + len(chunk) > max_bytes:
+                    await websocket.send_json(
+                        {"type": "VOICE_ERROR", "error": "Audio payload exceeds maximum allowed size"}
+                    )
+                    await websocket.close(code=1009, reason="Audio payload too large")
+                    break
+                audio_buffer.extend(chunk)
 
             elif "text" in message and message["text"]:
-                # JSON control message
                 try:
                     data = json.loads(message["text"])
                 except json.JSONDecodeError:
                     continue
 
+                if not isinstance(data, dict):
+                    continue
+
                 msg_type = data.get("type", "")
 
                 if msg_type == "voice_start":
-                    # New recording session — reset buffer
                     audio_buffer = bytearray()
-                    source_format = data.get("format", "amr")
-                    logger.info(f"Voice recording started (format={source_format})")
+                    source_format = str(data.get("format", "amr"))
+                    logger.info("Voice recording started (format=%s)", source_format)
 
                 elif msg_type == "voice_end":
-                    # Recording finished — transcribe the buffer
                     if source_format == "text":
-                        text_val = data.get("text", "")
+                        text_val = str(data.get("text", ""))
                         result = {"text": text_val, "duration_ms": 0}
+                    elif voice_agent is None:
+                        await websocket.send_json(
+                            {"type": "VOICE_ERROR", "error": "Voice transcription unavailable"}
+                        )
+                        audio_buffer = bytearray()
+                        continue
                     else:
                         if len(audio_buffer) == 0:
                             await websocket.send_json(
@@ -1608,53 +1677,47 @@ async def voice_ws(websocket: WebSocket):
                             continue
 
                         logger.info(
-                            f"Voice recording ended ({len(audio_buffer)} bytes). Transcribing..."
+                            "Voice recording ended (%d bytes). Transcribing...",
+                            len(audio_buffer),
                         )
                         result = await voice_agent.transcribe_bytes(
                             bytes(audio_buffer), source_format=source_format
                         )
 
                     voice_response = ""
-                    if result["text"]:
-                        logger.info(f'Voice text: "{result["text"][:80]}..."')
+                    if result.get("text"):
+                        logger.info("Voice query transcribed (%d chars)", len(result["text"]))
                         voice_response = await generate_voice_response(result["text"])
 
                     response = {
                         "type": "VOICE_TRANSCRIPTION",
-                        "text": result["text"],
+                        "text": result.get("text", ""),
                         "response": voice_response,
-                        "duration_ms": result["duration_ms"],
+                        "duration_ms": result.get("duration_ms", 0),
                     }
                     if result.get("error"):
                         response["error"] = result["error"]
 
                     await websocket.send_json(response)
-
-                    # Reset buffer for next recording
                     audio_buffer = bytearray()
 
+    except asyncio.TimeoutError:
+        logger.warning("Voice WebSocket timed out")
     except WebSocketDisconnect:
         logger.info("Voice WebSocket disconnected")
     except Exception as exc:
-        logger.exception(f"Voice WS error: {exc}")
+        logger.exception("Voice WS error: %s", exc)
 
 
 async def generate_voice_response(text: str) -> str:
-    """
-    Use Ollama to generate a conversational response for the voice command,
-    integrating the latest sensor/user telemetry context and retrieved memories
-    for a Jarvis-like experience.
-    """
-    import httpx
+    """Generate a response for a spoken/typed query, enforcing crisis checks first."""
+    if detect_crisis(text):
+        return HELPLINE_MESSAGE
 
-    # 1. Compile active telemetry context
     context_str = "No active telemetry context available."
-    loc = "home"
-    stress = 42
-    noise = 40
-    light = 150
+    loc = "unknown"
+    stress: Optional[float] = None
     apps = 0
-    typos = 0.0
     task_name = "None"
 
     if latest_contexts:
@@ -1664,27 +1727,25 @@ async def generate_voice_response(text: str) -> str:
             user_state = ctx.get("user_state", {})
             active_task = ctx.get("active_task")
 
-            loc = sensor.get("location", "home")
-            stress = user_state.get("stress_score", 42)
-            noise = sensor.get("ambient_noise_db", 40)
-            light = sensor.get("ambient_light_lux", 150)
+            loc = sensor.get("location", "unknown")
+            stress = user_state.get("stress_score")
+            noise = sensor.get("ambient_noise_db", "unknown")
+            light = sensor.get("ambient_light_lux", "unknown")
             apps = sensor.get("app_switches", 0)
-            typos = sensor.get("typo_rate", 0.0)
-            task_name = active_task.get("name") if active_task else "None"
+            if isinstance(active_task, dict):
+                task_name = active_task.get("description") or active_task.get("name") or "None"
 
             context_str = (
                 f"- User Current Location: {loc}\n"
-                f"- User Stress Score: {stress}/100\n"
+                f"- User Stress Score: {stress if stress is not None else 'no data'}/100\n"
                 f"- Active Working Task: {task_name}\n"
                 f"- Application Switches (15m): {apps}\n"
-                f"- Typo Rate: {typos:.2f}\n"
                 f"- Ambient Noise: {noise} dB\n"
                 f"- Ambient Light Level: {light} lux\n"
             )
         except Exception as exc:
-            logger.warning(f"Failed to compile telemetry context: {exc}")
+            logger.warning("Failed to compile telemetry context: %s", exc)
 
-    # 2. Check if the voice command is asking to retrieve memories
     text_lower = text.lower()
     is_memory_query = any(
         kw in text_lower
@@ -1705,7 +1766,6 @@ async def generate_voice_response(text: str) -> str:
     retrieved_memories = []
     if is_memory_query and chroma:
         try:
-            # We clean up common request phrases to perform a better semantic query
             query_term = text
             for kw in [
                 "fetch data from memory",
@@ -1719,8 +1779,9 @@ async def generate_voice_response(text: str) -> str:
             if not query_term:
                 query_term = "work stress tasks activities"
 
-            logger.info(f"Querying Chroma for voice assistant: '{query_term}'")
-            results = chroma.query_memories(query_text=query_term, n_results=3)
+            results = await asyncio.to_thread(
+                chroma.query_memories, query_text=query_term, n_results=3
+            )
             if results:
                 retrieved_memories = results
                 mem_lines = []
@@ -1732,113 +1793,107 @@ async def generate_voice_response(text: str) -> str:
                     mem_lines.append(f"- {t} (Location: {m_loc}, Stress: {m_stress})")
                 memories_str = "\n".join(mem_lines)
         except Exception as exc:
-            logger.warning(f"Failed to query Chroma in voice response: {exc}")
+            logger.warning("Failed to query Chroma in voice response: %s", exc)
 
-    # 3. Build the Jarvis-like system prompt
     system_prompt = (
-        "You are FRIDAY, an advanced, highly intelligent, empathetic, Jarvis-like AI assistant. "
-        "Answer the user's spoken command/question in exactly 1 or 2 concise, friendly, and smart sentences. "
-        "Integrate the user's real-time context metrics below to give precise, contextual answers if helpful. "
-        "Keep your tone conversational, warm, and professional. Do not exceed 2 sentences.\n\n"
+        "You are FRIDAY, an empathetic AI assistant. "
+        "Answer the user's question in 1 or 2 concise, grounded sentences. "
+        "Use only the real-time context and retrieved memories below; never invent data or claim to have changed device settings.\n\n"
         f"USER REAL-TIME CONTEXT:\n{context_str}"
     )
     if is_memory_query:
         system_prompt += f"\n\nUSER RETRIEVED MEMORIES:\n{memories_str}"
 
     response_text = None
+    shared_state.set_voice_active(True)
     try:
-        async with httpx.AsyncClient(timeout=settings.LLM_TIMEOUT) as client:
-            resp = await client.post(
-                f"{settings.OLLAMA_BASE_URL}/api/generate",
-                json={
-                    "model": settings.PRIMARY_LLM_MODEL,
-                    "prompt": f"<system>{system_prompt}</system>\nUser voice command: {text}",
-                    "stream": False,
-                    "options": {"temperature": 0.5, "num_predict": 60},
-                },
-            )
-            resp.raise_for_status()
-            response_text = resp.json().get("response", "").strip()
-    except Exception as e:
-        logger.warning(f"Ollama voice response generation failed: {e}")
+        async with shared_state.get_ollama_lock():
+            async with httpx.AsyncClient(timeout=settings.LLM_TIMEOUT) as client:
+                resp = await client.post(
+                    f"{settings.OLLAMA_BASE_URL}/api/generate",
+                    json={
+                        "model": settings.PRIMARY_LLM_MODEL,
+                        "prompt": f"<system>{system_prompt}</system>\nUser voice command: {text}",
+                        "stream": False,
+                        "options": {"temperature": 0.5, "num_predict": 80},
+                    },
+                )
+                resp.raise_for_status()
+                response_text = resp.json().get("response", "").strip()
+    except Exception as exc:
+        logger.warning("Ollama voice response generation failed: %s", exc)
+    finally:
+        shared_state.set_voice_active(False)
 
     if response_text:
         return response_text
 
-    # 4. Smart, high-fidelity fallback responder (No robotic "I heard you say... I'm processing it now")
     if is_memory_query:
         if retrieved_memories:
             top_mem = retrieved_memories[0].get("text", "")
             if len(retrieved_memories) > 1:
                 second_mem = retrieved_memories[1].get("text", "")
-                return f"I retrieved a couple of past episodes. Specifically: '{top_mem}', and another record says: '{second_mem}'."
-            else:
-                return f"According to your past memories, '{top_mem}'."
-        else:
-            return "I searched your past memory records but did not find any relevant episodes matching that query."
-
-    is_status_query = any(
-        kw in text_lower
-        for kw in [
-            "status",
-            "stress",
-            "how am i",
-            "current state",
-            "how is it going",
-            "active task",
-            "metric",
-        ]
-    )
-    if is_status_query:
-        if task_name and task_name != "None":
-            task_desc = f"focusing on your task '{task_name}'"
-        else:
-            task_desc = "not currently working on a specific task"
-
-        if stress > 60:
-            return f"Your current stress is elevated at {stress}/100 while at {loc}. I suggest pausing for a moment to take a deep breath."
-        else:
-            return f"You are currently at {loc} with a healthy stress score of {stress}/100, and you are {task_desc}."
+                return f"I retrieved two past records: '{top_mem}', and '{second_mem}'."
+            return f"From your memory log: '{top_mem}'."
+        return "No matching memory records were found."
 
     if any(
         kw in text_lower
-        for kw in ["silence", "quiet", "mute", "block", "do not disturb"]
+        for kw in ["status", "stress", "how am i", "current state", "how is it going", "active task", "metric"]
     ):
-        return "Muting alerts and notifications now. I'll make sure you can work without distractions."
-
-    if "focus" in text_lower:
-        return "Workspace optimized for focus mode. I've minimized noise and interruptions to help you concentrate."
+        if stress is None:
+            return "No live telemetry has been received from your phone yet."
+        task_desc = (
+            f"working on '{task_name}'"
+            if task_name and task_name != "None"
+            else "with no active task recorded"
+        )
+        return f"Current stress score is {stress}/100 at {loc}, {task_desc}."
 
     if any(kw in text_lower for kw in ["evening", "brief", "summary"]):
-        return f"Evening brief is ready: you spent your session at {loc} with average stress at {stress}/100 and minimal interruptions."
+        if db:
+            logs = await asyncio.to_thread(db.export_logs, limit=50)
+            if logs:
+                avg_stress = round(sum(row["stress_score"] for row in logs) / len(logs), 1)
+                return f"Logged brief: {len(logs)} recorded events with an average stress score of {avg_stress}/100."
+        return "No logged session data is available for a brief yet."
 
-    # General conversational fallback
-    return f"I've received your query to '{text}' and logged it to keep your workspace optimized. Let me know if you want me to fetch any memory or tell you your current status."
+    if any(kw in text_lower for kw in ["silence", "quiet", "mute", "block", "do not disturb", "focus"]):
+        return "The hub cannot toggle phone Do Not Disturb directly; toggle Focus Mode on your phone to mute alerts."
+
+    return "The local LLM is offline, so I could not generate a custom answer right now."
 
 
 # ──────────────────────────────────────────────────────────────────────────────
 # HTTP — Voice Transcription (file upload)
 # ──────────────────────────────────────────────────────────────────────────────
 
-from fastapi import UploadFile, File
-
 
 @app.post("/api/transcribe", tags=["voice"])
-async def transcribe_audio(file: UploadFile = File(...)):
-    """
-    HTTP endpoint for single-shot audio transcription.
-    Upload an audio file and receive the transcribed text.
-    """
+async def transcribe_audio(request: FastAPIRequest, file: UploadFile = File(...)):
+    """HTTP endpoint for single-shot audio transcription (local or authenticated client)."""
+    if not _is_authorized_voice_conn(request):
+        raise HTTPException(status_code=403, detail="Authentication required")
     if voice_agent is None:
         raise HTTPException(status_code=503, detail="Voice transcription unavailable")
 
-    audio_data = await file.read()
+    chunks: list[bytes] = []
+    total_size = 0
+    max_bytes = settings.MAX_VOICE_AUDIO_BYTES
+    while True:
+        chunk = await file.read(65536)
+        if not chunk:
+            break
+        total_size += len(chunk)
+        if total_size > max_bytes:
+            raise HTTPException(status_code=413, detail="Uploaded audio exceeds maximum size limit")
+        chunks.append(chunk)
+
+    audio_data = b"".join(chunks)
     if len(audio_data) == 0:
         raise HTTPException(status_code=400, detail="Empty audio file")
 
-    # Determine format from filename extension
-    ext = file.filename.rsplit(".", 1)[-1].lower() if file.filename else "wav"
-
+    ext = file.filename.rsplit(".", 1)[-1].lower() if file.filename and "." in file.filename else "wav"
     result = await voice_agent.transcribe_bytes(audio_data, source_format=ext)
 
     if result.get("error"):
@@ -1849,10 +1904,6 @@ async def transcribe_audio(file: UploadFile = File(...)):
         "duration_ms": result["duration_ms"],
     }
 
-
-# ──────────────────────────────────────────────────────────────────────────────
-# Entry point
-# ──────────────────────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
     uvicorn.run(

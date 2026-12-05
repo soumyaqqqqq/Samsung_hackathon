@@ -1,5 +1,6 @@
 package com.friday.node
 
+import com.friday.node.ml.StressBands
 import android.accessibilityservice.AccessibilityService
 import android.content.BroadcastReceiver
 import android.content.ComponentName
@@ -85,7 +86,8 @@ import com.friday.node.data.remote.OnboardingService
 import com.friday.node.onboarding.viewmodel.OnboardingViewModel
 import com.friday.node.onboarding.viewmodel.OnboardingViewModelFactory
 import com.friday.node.onboarding.ui.screens.OnboardingScreen
-import kotlinx.coroutines.CoroutineScope
+import com.friday.node.utils.CrisisDetector
+import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -139,13 +141,15 @@ class MainActivity : ComponentActivity() {
     // ── User Profile ─────────────────────────────────────────────────────────────
     private var userName = mutableStateOf("")
     private var userRole = mutableStateOf("")
-    private var productivityPercentage = mutableStateOf("Learning...")
-    private var peakFocusTime = mutableStateOf("Learning...")
+    private var productivityPercentage = mutableStateOf("No data")
+    private var peakFocusTime = mutableStateOf("No data")
     private var stressSpikeTime = mutableStateOf("None")
-    private var focusPercentage = mutableStateOf("Learning...")
-    private var focusImprovementPercent = mutableStateOf("0%")
-    private var confidencePercentage = mutableStateOf("Learning...")
-    private var memoryMatchPercentage = mutableStateOf("Learning...")
+    private var focusPercentage = mutableStateOf("No data")
+    private var confidencePercentage = mutableStateOf("No data")
+    private var scoreSourceLabel = mutableStateOf<String?>(null)
+    @Volatile private var hubScore: Int? = null
+    @Volatile private var hubScoreTs: Long? = null
+    private var memoryMatchPercentage = mutableStateOf("No data")
 
     // ── Telemetry ────────────────────────────────────────────────────────────────
     private var sessionStartTimeMs = System.currentTimeMillis()
@@ -165,14 +169,28 @@ class MainActivity : ComponentActivity() {
     private var hubPort = mutableStateOf("8000")
     private var isFocusModeActive = mutableStateOf(false)
     private var isReduceInterruptActive = mutableStateOf(false)
-    private val localMemories = mutableStateListOf(
-        "User prefers working in dark mode on mobile and desktop.",
-        "Typically starts evening wind-down around 9:30 PM.",
-        "Likes to focus on coding during morning hours (9 AM - 12 PM).",
-        "Prefers minimal notifications during high-focus sessions.",
-        "VS Code is the primary development workspace."
-    )
-    private val localDevices = mutableStateListOf("Galaxy S26" to "ACTIVE", "Work Laptop" to "ACTIVE")
+    private val localMemories = mutableStateListOf<String>()
+    private val localDevices = mutableStateListOf<Pair<String, String>>()
+
+    private fun loadPersistedUserCollections() {
+        lifecycleScope.launch(Dispatchers.IO) {
+            val db = RoomDatabase.getInstance(this@MainActivity)
+            val savedMemories = db.getSavedItems("memory").map { it.first }
+            val savedDevices = db.getSavedItems("device")
+            withContext(Dispatchers.Main) {
+                localMemories.clear()
+                localMemories.addAll(savedMemories)
+                localDevices.clear()
+                localDevices.addAll(savedDevices)
+            }
+        }
+    }
+
+    private fun capTimelineEvents() {
+        while (timelineEvents.size > 50) {
+            timelineEvents.removeAt(timelineEvents.lastIndex)
+        }
+    }
 
     // ── Dialog Flags ─────────────────────────────────────────────────────────────
     private var showMemoriesDialog = mutableStateOf(false)
@@ -181,11 +199,8 @@ class MainActivity : ComponentActivity() {
     private var showClearMemoriesConfirmDialog = mutableStateOf(false)
     private var showDisconnectDevicesConfirmDialog = mutableStateOf(false)
 
-    // ── Model Download & AI State ────────────────────────────────────────────────
+    // ── Legacy Model Cleanup State ───────────────────────────────────────────────
     private var isModelDownloadedState = mutableStateOf(false)
-    private var isDownloadingModel = mutableStateOf(false)
-    private var downloadProgress = mutableStateOf(0f)
-    private var showConsentDialog = mutableStateOf(false)
 
     // ── Permission State ─────────────────────────────────────────────────────────
     private var isAccessibilityGranted = mutableStateOf(false)
@@ -204,10 +219,25 @@ class MainActivity : ComponentActivity() {
                     appSwitchesCount.value += 1
                     recalculateLocalStress()
                     timelineEvents.add(0, TimelineEvent("App Shift", "Opened $pkg", timeStr, "app"))
-                    if (timelineEvents.size > 50) timelineEvents.removeLast()
+                    if (timelineEvents.size > 50) timelineEvents.removeAt(timelineEvents.lastIndex)
                 }
                 "com.friday.node.TYPING_CADENCE_DETECTED" -> {
                     averageTypingCadenceMs.value = intent.getLongExtra("average_delay_ms", 0L)
+                    recalculateLocalStress()
+                }
+                "com.friday.node.HUB_ASSESSMENT" -> {
+                    val score = intent.getIntExtra("score", -1)
+                    if (score in 0..100) {
+                        hubScore = score
+                        hubScoreTs = intent.getLongExtra("ts", System.currentTimeMillis())
+                        lastStressCalcTimeMs = 0L
+                        recalculateLocalStress()
+                    }
+                }
+                "com.friday.node.WINDOW_CLOSED" -> {
+                    // Dashboard scores the current window so far, same meaning as the service's samples.
+                    appSwitchesCount.value = 0
+                    notificationsCount.value = 0
                     recalculateLocalStress()
                 }
                 "com.friday.node.NOTIFICATION_INTERCEPTED" -> {
@@ -219,7 +249,7 @@ class MainActivity : ComponentActivity() {
                     notificationsCount.value += 1
                     recalculateLocalStress()
                     timelineEvents.add(0, TimelineEvent("Alert Muted", "$title ($pkg)", timeStr, "notification"))
-                    if (timelineEvents.size > 50) timelineEvents.removeLast()
+                    if (timelineEvents.size > 50) timelineEvents.removeAt(timelineEvents.lastIndex)
                     attentionTasks.add(JSONObject().apply {
                         put("type", "notification")
                         put("action_id", "notif_${timestamp}_${pkg.hashCode()}")
@@ -238,11 +268,16 @@ class MainActivity : ComponentActivity() {
                     val connected = intent.getBooleanExtra("is_connected", false)
                     isConnected.value = connected
                     connectionStatus.value = if (connected) "Connected to Hub" else "Hub Offline (Caching)"
+                    val resolvedIp = DiscoveryManager.getResolvedHubIp()
+                    if (!resolvedIp.isNullOrBlank() && hubIp.value.isBlank()) {
+                        hubIp.value = resolvedIp
+                    }
                 }
                 "com.friday.node.LOCATION_CHANGED" -> {
                     val loc = intent.getStringExtra("location") ?: "home"
                     locationState.value = loc
                     timelineEvents.add(0, TimelineEvent("Location Shift", "Moved to ${loc.uppercase(Locale.getDefault())}", timeStr, "location"))
+                    capTimelineEvents()
                 }
                 "com.friday.node.ACTION_RECEIVED" -> {
                     val payload = intent.getStringExtra("action_payload") ?: ""
@@ -266,6 +301,7 @@ class MainActivity : ComponentActivity() {
                                 if (topSite != null && topSite.first != lastDeviceSwitchSite.value) {
                                     lastDeviceSwitchSite.value = topSite.first
                                     timelineEvents.add(0, TimelineEvent("Device Switch", "Last on Laptop: ${topSite.first}", timeStr, "continuity"))
+                                    capTimelineEvents()
                                 }
                             }
                         }
@@ -280,18 +316,30 @@ class MainActivity : ComponentActivity() {
                                     val t = if (reason == "resumed") "Handoff Resumed" else "Handoff Dismissed"
                                     val m = if (reason == "resumed") "Resumed laptop task" else "Dismissed laptop task"
                                     timelineEvents.add(0, TimelineEvent(t, m, timeStr, "continuity"))
+                                    capTimelineEvents()
                                 }
                             }
                             "FRIDAY_CARD", "MEDIA_HANDOFF", "PAGE_HANDOFF" -> {
-                                activeActionCard.value = json
+                                val isHandoff = type == "MEDIA_HANDOFF" || type == "PAGE_HANDOFF"
+                                val cardScore = json.optDouble("score", 0.0)
+                                val suppressLowPriority = (isFocusModeActive.value || isReduceInterruptActive.value) && !isHandoff && cardScore < 85.0
                                 val message = json.optString("message", "")
+                                if (!suppressLowPriority) {
+                                    activeActionCard.value = json
+                                    if (message.isNotEmpty()) {
+                                        wellbeingPrompt.value = message
+                                    }
+                                }
                                 if (message.isNotEmpty()) {
-                                    wellbeingPrompt.value = message
-                                    if (attentionTasks.none { it.optString("action_id") == json.optString("action_id") }) attentionTasks.add(json)
+                                    if (attentionTasks.none { it.optString("action_id") == json.optString("action_id") }) {
+                                        attentionTasks.add(json)
+                                        while (attentionTasks.size > 20) attentionTasks.removeAt(0)
+                                    }
                                     val agent = json.optString("agent", "Orchestrator")
                                     val eventType = if (type == "FRIDAY_CARD") "suggestion" else "continuity"
                                     val eventTitle = if (type == "FRIDAY_CARD") "FRIDAY Action" else "Continuity Shift"
                                     timelineEvents.add(0, TimelineEvent(eventTitle, "[$agent Agent] $message", timeStr, eventType))
+                                    capTimelineEvents()
                                 }
                             }
                             "LAPTOP_STATUS" -> { /* handled above via laptop_active */ }
@@ -348,10 +396,9 @@ class MainActivity : ComponentActivity() {
             recalculateLocalStress()
         }
 
-        // Event-driven buffer count update (no continuous polling loop)
         updateBufferedEventsCount()
+        loadPersistedUserCollections()
         isModelDownloadedState.value = LocalFallbackEngine.isModelDownloaded(this)
-        isDownloadingModel.value = LocalFallbackEngine.isDownloading()
 
         val filter = IntentFilter().apply {
             addAction("com.friday.node.APP_SWITCH_DETECTED")
@@ -361,8 +408,14 @@ class MainActivity : ComponentActivity() {
             addAction("com.friday.node.CONNECTION_STATE_CHANGED")
             addAction("com.friday.node.ACTION_RECEIVED")
             addAction("com.friday.node.LOCATION_CHANGED")
+            addAction("com.friday.node.WINDOW_CLOSED")
+            addAction("com.friday.node.HUB_ASSESSMENT")
         }
-        registerReceiver(telemetryReceiver, filter, if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) Context.RECEIVER_NOT_EXPORTED else RECEIVER_EXPORTED)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(telemetryReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(telemetryReceiver, filter)
+        }
 
         setContent {
             val showOnboarding = remember { mutableStateOf(!isOnboardingComplete) }
@@ -375,6 +428,11 @@ class MainActivity : ComponentActivity() {
                     OnboardingScreen(viewModel = vm, deviceId = deviceId, onOnboardingFinished = {
                         userName.value = configManager.getUserName().ifEmpty { userName.value }
                         showOnboarding.value = false
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED
+                        ) {
+                            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 101)
+                        }
                         // Onboarding complete: launch services immediately using instant heuristic fallback (<10ms, 0MB)
                         startFridayServices(fromOnboarding = true)
                         checkPermissionsState()
@@ -393,7 +451,7 @@ class MainActivity : ComponentActivity() {
 
     private fun startSessionTimer() {
         sessionTimerJob?.cancel()
-        sessionTimerJob = CoroutineScope(Dispatchers.Default).launch {
+        sessionTimerJob = lifecycleScope.launch(Dispatchers.Default) {
             while (isActive) {
                 val ms = System.currentTimeMillis() - sessionStartTimeMs
                 val mins = (ms / 60000).toInt()
@@ -415,7 +473,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun updateBufferedEventsCount() {
-        CoroutineScope(Dispatchers.IO).launch {
+        lifecycleScope.launch(Dispatchers.IO) {
             try {
                 val db = RoomDatabase.getInstance(this@MainActivity)
                 val count = db.getEventCount()
@@ -426,15 +484,33 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    @Deprecated("Deprecated in Java")
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        val granted = grantResults.isNotEmpty() && grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (requestCode == 102 && granted) {
+            voiceAssistantManager.startRecording()
+        } else if (requestCode == 101) {
+            checkPermissionsState()
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         val connected = WebSocketManager.getInstance().isConnected()
         isConnected.value = connected
         connectionStatus.value = if (connected) "Connected to Hub" else "Searching for Hub..."
+        val resolvedIp = DiscoveryManager.getResolvedHubIp()
+        if (!resolvedIp.isNullOrBlank() && hubIp.value.isBlank()) {
+            hubIp.value = resolvedIp
+        }
         if (connected) triggerTelemetryRefresh {}
         checkPermissionsState()
         isModelDownloadedState.value = LocalFallbackEngine.isModelDownloaded(this)
-        isDownloadingModel.value = LocalFallbackEngine.isDownloading()
         updateBufferedEventsCount()
         startSessionTimer()
     }
@@ -450,70 +526,30 @@ class MainActivity : ComponentActivity() {
         try { unregisterReceiver(telemetryReceiver) } catch (e: Exception) { Log.e(TAG, "Unregister failed: ${e.message}") }
     }
 
-    // ── Helpers ──────────────────────────────────────────────────────────────────
-    private fun getDynamicGreeting(name: String): String {
-        val hour = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
-        return getString(when (hour) {
-            in 0..11 -> R.string.greeting_morning
-            in 12..16 -> R.string.greeting_afternoon
-            in 17..21 -> R.string.greeting_evening
-            else -> R.string.greeting_night
-        }, name)
-    }
-
-    private fun getDynamicDate(): String = try {
-        SimpleDateFormat("EEEE,\nMMMM d, yyyy", Locale.getDefault()).format(Date())
-    } catch (_: Exception) { "Sunday,\nJune 14, 2026" }
-
-    private fun getMotivatingSubtitle(): String {
-        val hour = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
-        return when (hour) {
-            in 5..11 -> "Rise and shine! A fresh start to achieve your goals today."
-            in 12..16 -> "Keep going! You're making great progress. Stay focused."
-            in 17..21 -> "Great job today. Take a moment to appreciate your effort."
-            else -> "Rest well. Sleep is the fuel for tomorrow's success."
-        }
-    }
-
     private fun simulateNetworkDrop(context: Context) {
         showToast("Simulating Network Failure...")
-        // Disconnect WebSocket to force offline mode
         WebSocketManager.getInstance().disconnect()
-        
-        // Trigger local BPE fallback tokenization
-        val prompt = "User state: high stress detected. Recommendation: active coaching required."
-        val tokenIds = com.friday.node.utils.LocalFallbackEngine.LlamaTokenizer.encode(prompt)
-        val tokenListStr = tokenIds.joinToString(", ")
-        Log.i("FRIDAY_OFFLINE_DEMO", "Offline Fallback Tokenizer Active!")
-        Log.i("FRIDAY_OFFLINE_DEMO", "Input Prompt: \"$prompt\"")
-        Log.i("FRIDAY_OFFLINE_DEMO", "Generated BPE Token IDs: [$tokenListStr]")
-        
-        // Run rule-based or mock ONNX inference to verify
+
         val mockContext = JSONObject().apply {
-            val meta = JSONObject().apply {
+            put("metadata", JSONObject().apply {
                 put("session_id", "demo_samsung_phone")
                 put("timestamp", System.currentTimeMillis())
-            }
-            val sensor = JSONObject().apply {
+            })
+            put("sensor_data", JSONObject().apply {
                 put("focused_app", "com.android.chrome")
-                put("typo_rate", 0.18)
+                put("typing_cadence", 110L)
                 put("app_switches", 12)
-            }
-            val user = JSONObject().apply {
+            })
+            put("user_state", JSONObject().apply {
                 put("stress_score", 88)
-            }
-            put("metadata", meta)
-            put("sensor_data", sensor)
-            put("user_state", user)
+            })
         }
-        
-        // Directly send context through local fallback to trigger action card
-        CoroutineScope(Dispatchers.Main).launch {
-            val result = com.friday.node.utils.LocalFallbackEngine.processOfflineContext(mockContext)
-            Log.i("FRIDAY_OFFLINE_DEMO", "Local Fallback Inference: ${result.message}")
+
+        lifecycleScope.launch {
+            val result = LocalFallbackEngine.processOfflineContext(mockContext, this@MainActivity)
             showToast("Offline fallback active: ${result.message.take(30)}...")
-            
-            val cardPayload = JSONObject().apply {
+
+            activeActionCard.value = JSONObject().apply {
                 put("type", "FRIDAY_CARD")
                 put("action_id", "act_offline_${System.currentTimeMillis()}")
                 put("message", result.message)
@@ -523,15 +559,13 @@ class MainActivity : ComponentActivity() {
                 put("tier", result.tier)
                 put("timestamp", System.currentTimeMillis())
             }
-            
-            activeActionCard.value = cardPayload
         }
     }
 
     private fun simulateReconnect(context: Context) {
         showToast("Reconnecting Hub...")
-        // Try to connect manually to our normal ws url
-        val ip = hubIp.value.ifEmpty { "10.0.2.2" } // default emulator host loopback
+        val resolved = DiscoveryManager.getResolvedHubIp()
+        val ip = hubIp.value.ifEmpty { resolved ?: "10.0.2.2" }
         val port = hubPort.value.ifEmpty { "8000" }
         WebSocketManager.getInstance().connect("ws://$ip:$port/ws/android")
     }
@@ -549,45 +583,23 @@ class MainActivity : ComponentActivity() {
         else -> pkg.split(".").lastOrNull()?.replaceFirstChar { it.titlecase(Locale.getDefault()) } ?: "App"
     }
 
-    private fun getSafeTimestamp(json: JSONObject): Long {
-        val ts = json.optLong("timestamp", 0L)
-        return when {
-            ts == 0L -> System.currentTimeMillis()
-            ts < 10_000_000_000L -> ts * 1000L
-            else -> ts
-        }
-    }
-
-    private fun getProcessedAttentionTasks(tasks: List<JSONObject>): List<JSONObject> {
-        val cards = tasks.filter { it.optString("type") != "notification" }
-        val groupedNotifs = tasks.filter { it.optString("type") == "notification" }
-            .groupBy { it.optString("package", it.optString("agent")) }
-
-        val processedNotifs = groupedNotifs.map { (pkg, group) ->
-            if (group.size == 1) return@map group[0]
-            val sorted = group.sortedByDescending { getSafeTimestamp(it) }
-            val agentName = if (pkg.contains(".")) getAppNameFromPackage(pkg) else pkg
-            val summary = "${group.size} notifications: " + sorted.take(3).joinToString("; ") {
-                val t = it.optString("title", ""); val m = it.optString("message", "")
-                if (t.isNotEmpty()) "$t: $m" else m
-            } + if (group.size > 3) "..." else ""
-            JSONObject().apply {
-                put("type", "notification"); put("action_id", sorted[0].optString("action_id"))
-                put("package", pkg); put("agent", agentName)
-                put("message", summary); put("timestamp", getSafeTimestamp(sorted[0]))
-            }
-        }
-        return (cards + processedNotifs).sortedByDescending { getSafeTimestamp(it) }.take(6)
-    }
-
     private fun checkPermissionsState() {
         val configManager = OnboardingConfigManager(this)
         val accEnabled = isAccessibilityServiceEnabled(this, com.friday.node.service.FRIDAYAccessibilityService::class.java)
         isAccessibilityGranted.value = accEnabled
         configManager.setModuleEnabled("Accessibility & Touch", accEnabled)
 
-        val listeners = Settings.Secure.getString(contentResolver, "enabled_notification_listeners")
-        val notifEnabled = listeners != null && listeners.contains(packageName)
+        val expectedNotif = ComponentName(this, com.friday.node.service.FRIDAYNotificationListener::class.java)
+        val listeners = Settings.Secure.getString(contentResolver, "enabled_notification_listeners") ?: ""
+        var notifEnabled = false
+        val notifSplitter = TextUtils.SimpleStringSplitter(':').apply { setString(listeners) }
+        while (notifSplitter.hasNext()) {
+            val comp = ComponentName.unflattenFromString(notifSplitter.next())
+            if (comp != null && comp == expectedNotif) {
+                notifEnabled = true
+                break
+            }
+        }
         isNotificationAccessGranted.value = notifEnabled
         configManager.setModuleEnabled("Notification & Activity", notifEnabled)
 
@@ -604,23 +616,42 @@ class MainActivity : ComponentActivity() {
 
     private fun recalculateLocalStress() {
         val now = System.currentTimeMillis()
-        // Debounce to at most once per 200ms to eliminate UI thread looper saturation
         if (now - lastStressCalcTimeMs < 200L) return
         lastStressCalcTimeMs = now
 
         val switches = appSwitchesCount.value
         val cadence = averageTypingCadenceMs.value
         val notifs = notificationsCount.value
+        val screenSec = ((now - sessionStartTimeMs) / 1000L).toInt().coerceAtLeast(0)
+        val currentPkg = recentApp.value.takeIf { it != "None" }
 
-        CoroutineScope(Dispatchers.Default).launch {
+        lifecycleScope.launch(Dispatchers.Default) {
             val result = LocalFallbackEngine.evaluateOfflineContext(
                 appSwitchesCount = switches,
                 averageTypingCadenceMs = cadence,
                 notificationsPerMin = notifs,
-                context = this@MainActivity
+                screenOnTimeSec = screenSec,
+                focusedApp = currentPkg,
+                context = this@MainActivity,
+                recordBaseline = false
             )
+            val baselineCount = RoomDatabase.getInstance(this@MainActivity)
+                .getPersonalBaseline("metric_app_switches")?.sampleCount ?: 0L
             withContext(Dispatchers.Main) {
-                stressScore.value = result.stressScore
+                val (shown, source) = com.friday.node.ml.ScoreSource.choose(
+                    result.stressScore, hubScore, hubScoreTs, now,
+                    stressScore.value.takeIf { scoreSourceLabel.value != null }, scoreSourceLabel.value
+                )
+                stressScore.value = shown
+                scoreSourceLabel.value = source
+                val focusScore = (100 - shown).coerceIn(10, 100)
+                focusPercentage.value = "$focusScore%"
+                productivityPercentage.value = "${((focusScore * 0.9f).toInt().coerceIn(10, 100))}%"
+                confidencePercentage.value = if (result.learning) "Learning..." else "${result.confidence}%"
+                memoryMatchPercentage.value = if (baselineCount >= 5) "${minOf(95, 60 + baselineCount.toInt())}%" else "Learning"
+                if (result.stressScore < StressBands.ELEVATED && peakFocusTime.value == "No data") {
+                    peakFocusTime.value = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date())
+                }
                 if ((now - lastPromptUpdateTimeMs >= 60_000L || wellbeingPrompt.value.startsWith("FRIDAY ready"))
                     && (!isConnected.value || activeActionCard.value == null)) {
                     val newPrompt = result.empatheticRecommendation
@@ -633,11 +664,7 @@ class MainActivity : ComponentActivity() {
                 if (activityIntensities.size >= 16) activityIntensities.removeAt(0)
                 activityIntensities.add(intensity)
 
-                productivityPercentage.value = "${(96 - switches * 2 - notifs).coerceIn(10, 100)}%"
-                focusPercentage.value = "${(92 - switches * 3).coerceIn(10, 100)}%"
-                confidencePercentage.value = "${(88 - result.stressScore / 5).coerceIn(10, 100)}%"
-                memoryMatchPercentage.value = "${(82 + switches).coerceIn(50, 99)}%"
-                if (result.stressScore > 60) {
+                if (result.stressScore >= StressBands.FOCUS_SHIELD) {
                     stressSpikeTime.value = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date())
                 }
             }
@@ -645,7 +672,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun triggerTelemetryRefresh(onComplete: () -> Unit) {
-        CoroutineScope(Dispatchers.IO).launch {
+        lifecycleScope.launch(Dispatchers.IO) {
             val connected = WebSocketManager.getInstance().isConnected()
             val eventCount = RoomDatabase.getInstance(this@MainActivity).getEventCount()
             if (connected) {
@@ -692,10 +719,9 @@ class MainActivity : ComponentActivity() {
             showToast("Alert cleared")
         } else {
             val message = task.optString("message", "Attention required")
-            activeTaskName.value = "Optimize: $message"
+            activeTaskName.value = message
             activeTaskSteps.clear()
-            activeTaskSteps.addAll(listOf("Analyze VS Code metrics" to "COMPLETED", "Verify DB query efficiency" to "IN_PROGRESS", "Generate execution plan" to "PENDING"))
-            showToast("Journey started: $message")
+            showToast("Selected: $message")
         }
     }
 
@@ -712,15 +738,22 @@ class MainActivity : ComponentActivity() {
         val actionId = card.optString("action_id", "")
         val type = card.optString("type", "")
         val isHandoff = type == "MEDIA_HANDOFF" || type == "PAGE_HANDOFF"
-        val url = if (type == "MEDIA_HANDOFF")
-            "https://www.youtube.com/watch?v=${card.optString("video_id")}&t=${card.optInt("playback_timestamp_seconds")}s"
-        else card.optString("url", "")
+        val url = if (type == "MEDIA_HANDOFF") {
+            val vid = card.optString("video_id", "").trim()
+            if (vid.isNotEmpty()) {
+                "https://www.youtube.com/watch?v=${vid}&t=${card.optInt("playback_timestamp_seconds")}s"
+            } else {
+                "https://www.youtube.com"
+            }
+        } else {
+            card.optString("url", "")
+        }
 
         WebSocketManager.getInstance().sendFeedback(actionId, "helpful")
         attentionTasks.removeAll { it.optString("action_id") == actionId }
         activeActionCard.value = null
-        if (isHandoff && url.isNotEmpty()) {
-            try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply { flags = Intent.FLAG_ACTIVITY_NEW_TASK }) }
+        if (isHandoff && CrisisDetector.isSafeHttpUrl(url)) {
+            try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url.trim())).apply { flags = Intent.FLAG_ACTIVITY_NEW_TASK }) }
             catch (e: Exception) { Log.e(TAG, "URL launch failed: ${e.message}") }
         }
         wellbeingPrompt.value = "Feedback logged. Optimizing model."
@@ -745,8 +778,21 @@ class MainActivity : ComponentActivity() {
             bottomBar = {
                 CustomBottomNavBar(
                     activeTab = activeTab,
-                    onTabSelected = { activeTab = it; showProactiveOverlay.value = false },
-                    onSparkClicked = { showProactiveOverlay.value = !showProactiveOverlay.value }
+                    onTabSelected = {
+                        activeTab = it
+                        if (showProactiveOverlay.value) {
+                            voiceAssistantManager.cancel()
+                            showProactiveOverlay.value = false
+                        }
+                    },
+                    onSparkClicked = {
+                        if (showProactiveOverlay.value) {
+                            voiceAssistantManager.cancel()
+                            showProactiveOverlay.value = false
+                        } else {
+                            showProactiveOverlay.value = true
+                        }
+                    }
                 )
             },
             containerColor = MaterialTheme.colorScheme.background,
@@ -797,7 +843,18 @@ class MainActivity : ComponentActivity() {
                             isReduceInterruptActive.value = !isReduceInterruptActive.value
                             showToast(if (isReduceInterruptActive.value) "Interruption blocker active." else "Deactivated.")
                         },
-                        onExplainStress = { showExplainStressDialog.value = true }
+                        onExplainStress = { showExplainStressDialog.value = true },
+                        scoreSource = scoreSourceLabel.value ?: "",
+                        onCheckIn = { choice ->
+                            val label = com.friday.node.ml.CheckIn.labelFor(choice, stressScore.value)
+                            lifecycleScope.launch(Dispatchers.IO) {
+                                val ok = com.friday.node.ml.ModelStore.get(this@MainActivity).onLabel(label, System.currentTimeMillis())
+                                withContext(Dispatchers.Main) {
+                                    if (ok) recalculateLocalStress()
+                                    showToast(if (ok) "Got it — FRIDAY is learning" else "Thanks — you can check in again in a few minutes")
+                                }
+                            }
+                        }
                     )
                     2 -> ContinuityTab(
                         scrollState = continuityScrollState,
@@ -840,7 +897,9 @@ class MainActivity : ComponentActivity() {
                         },
                         onAttentionClick = ::handleAttentionTaskClick,
                         onOpenUrl = { url ->
-                            if (url.isNotEmpty()) try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply { flags = Intent.FLAG_ACTIVITY_NEW_TASK }) } catch (e: Exception) { Log.e(TAG, "URL open failed: ${e.message}") }
+                            if (CrisisDetector.isSafeHttpUrl(url)) {
+                                try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url.trim())).apply { flags = Intent.FLAG_ACTIVITY_NEW_TASK }) } catch (e: Exception) { Log.e(TAG, "URL open failed: ${e.message}") }
+                            }
                         },
                         recentApp = recentApp.value,
                         lastNotification = lastNotification.value,
@@ -856,8 +915,8 @@ class MainActivity : ComponentActivity() {
                         localMemoriesCount = localMemories.size,
                         bufferedEventsCount = bufferedEventsCount.value,
                         isModelDownloaded = isModelDownloadedState.value,
-                        isDownloadingModel = isDownloadingModel.value,
-                        downloadProgress = downloadProgress.value,
+                        isDownloadingModel = false,
+                        downloadProgress = 0f,
                         localDevices = localDevices,
                         hubIp = hubIp.value,
                         hubPort = hubPort.value,
@@ -868,18 +927,18 @@ class MainActivity : ComponentActivity() {
                         },
                         onManageMemories = { showMemoriesDialog.value = true },
                         onManageDevices = { showDevicesDialog.value = true },
-                        onDownloadModel = { showConsentDialog.value = true },
+                        onDownloadModel = { showToast("Rule-based engine is active on-device; legacy Phi-3 download disabled.") },
+                        onResetModel = {
+                            com.friday.node.ml.ModelStore.get(this@MainActivity).reset()
+                            recalculateLocalStress()
+                            showToast("Model reset to defaults")
+                        },
                         onDeleteModel = {
                             LocalFallbackEngine.deleteModel(this@MainActivity)
                             isModelDownloadedState.value = false
-                            showToast("Model deleted. Reclaimed 2.3 GB of storage.")
+                            showToast("Legacy model files deleted.")
                         },
-                        onCancelDownload = {
-                            LocalFallbackEngine.cancelDownload(this@MainActivity)
-                            isDownloadingModel.value = false
-                            downloadProgress.value = 0f
-                            showToast("Model download cancelled.")
-                        },
+                        onCancelDownload = {},
                         onSimulateDrop = { simulateNetworkDrop(this@MainActivity) },
                         onSimulateReconnect = { simulateReconnect(this@MainActivity) },
                         onDisconnectDevicesConfirm = { showDisconnectDevicesConfirmDialog.value = true },
@@ -916,7 +975,10 @@ class MainActivity : ComponentActivity() {
                         },
                         onReset = { voiceAssistantManager.cancel() },
                         onSendTextQuery = { cmd -> voiceAssistantManager.sendTextQuery(cmd) },
-                        onClose = { showProactiveOverlay.value = false }
+                        onClose = {
+                            voiceAssistantManager.cancel()
+                            showProactiveOverlay.value = false
+                        }
                     )
                 }
             }
@@ -928,7 +990,7 @@ class MainActivity : ComponentActivity() {
     // ─────────────────────────────────────────────────────────────────────────────
     @Composable
     private fun RenderSettingsDialogs() {
-        // Memories dialog — includes inline "Clear All" so the separate Forget button is gone
+        // Memories dialog — persisted in RoomDatabase
         if (showMemoriesDialog.value) {
             var newText by remember { mutableStateOf("") }
             AlertDialog(
@@ -936,11 +998,21 @@ class MainActivity : ComponentActivity() {
                 title = { Text("FRIDAY Memories", fontWeight = FontWeight.Black, color = MaterialTheme.colorScheme.onSurface) },
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Behavioural models and preferences stored in FRIDAY's memory graph.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("Behavioural models and preferences stored in FRIDAY's local memory store.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Spacer(Modifier.height(4.dp))
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                             OutlinedTextField(value = newText, onValueChange = { newText = it }, label = { Text("New habit / info", fontSize = 11.sp) }, singleLine = true, modifier = Modifier.weight(1f))
-                            Button(onClick = { if (newText.isNotBlank()) { localMemories.add(newText.trim()); newText = ""; showToast("Stored!") } }, shape = RoundedCornerShape(8.dp)) { Text("Add", fontSize = 11.sp) }
+                            Button(onClick = {
+                                val cleaned = newText.trim()
+                                if (cleaned.isNotEmpty()) {
+                                    localMemories.add(cleaned)
+                                    lifecycleScope.launch(Dispatchers.IO) {
+                                        RoomDatabase.getInstance(this@MainActivity).addSavedItem("memory", cleaned)
+                                    }
+                                    newText = ""
+                                    showToast("Stored!")
+                                }
+                            }, shape = RoundedCornerShape(8.dp)) { Text("Add", fontSize = 11.sp) }
                         }
                         Spacer(Modifier.height(4.dp))
                         if (localMemories.isEmpty()) {
@@ -948,17 +1020,29 @@ class MainActivity : ComponentActivity() {
                         } else {
                             LazyColumn(modifier = Modifier.heightIn(max = 220.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 items(localMemories.size) { i ->
+                                    val memText = localMemories[i]
                                     Row(modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f), RoundedCornerShape(8.dp)).padding(horizontal = 10.dp, vertical = 6.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                        Text(localMemories[i], fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface, modifier = Modifier.weight(1f))
-                                        IconButton(onClick = { localMemories.removeAt(i); showToast("Deleted") }, modifier = Modifier.size(32.dp)) { Icon(Icons.Default.Delete, "Delete", tint = Color.Red, modifier = Modifier.size(16.dp)) }
+                                        Text(memText, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface, modifier = Modifier.weight(1f))
+                                        IconButton(onClick = {
+                                            localMemories.removeAt(i)
+                                            lifecycleScope.launch(Dispatchers.IO) {
+                                                RoomDatabase.getInstance(this@MainActivity).removeSavedItem("memory", memText)
+                                            }
+                                            showToast("Deleted")
+                                        }, modifier = Modifier.size(32.dp)) { Icon(Icons.Default.Delete, "Delete", tint = Color.Red, modifier = Modifier.size(16.dp)) }
                                     }
                                 }
                             }
                         }
-                        // Clear All inline — no separate dialog/button needed
                         if (localMemories.isNotEmpty()) {
                             Spacer(Modifier.height(4.dp))
-                            TextButton(onClick = { localMemories.clear(); showToast("All memories cleared") }, modifier = Modifier.align(Alignment.End)) {
+                            TextButton(onClick = {
+                                localMemories.clear()
+                                lifecycleScope.launch(Dispatchers.IO) {
+                                    RoomDatabase.getInstance(this@MainActivity).clearSavedItems("memory")
+                                }
+                                showToast("All memories cleared")
+                            }, modifier = Modifier.align(Alignment.End)) {
                                 Text("Clear All", color = Color.Red, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                             }
                         }
@@ -968,7 +1052,7 @@ class MainActivity : ComponentActivity() {
             )
         }
 
-        // Devices dialog
+        // Devices dialog — persisted in RoomDatabase
         if (showDevicesDialog.value) {
             var newDevice by remember { mutableStateOf("") }
             AlertDialog(
@@ -980,7 +1064,17 @@ class MainActivity : ComponentActivity() {
                         Spacer(Modifier.height(4.dp))
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                             OutlinedTextField(value = newDevice, onValueChange = { newDevice = it }, label = { Text("Device name", fontSize = 11.sp) }, singleLine = true, modifier = Modifier.weight(1f))
-                            Button(onClick = { if (newDevice.isNotBlank()) { localDevices.add(newDevice.trim() to "ACTIVE"); newDevice = ""; showToast("Device linked!") } }, shape = RoundedCornerShape(8.dp)) { Text("Link", fontSize = 11.sp) }
+                            Button(onClick = {
+                                val cleaned = newDevice.trim()
+                                if (cleaned.isNotEmpty()) {
+                                    localDevices.add(cleaned to "ACTIVE")
+                                    lifecycleScope.launch(Dispatchers.IO) {
+                                        RoomDatabase.getInstance(this@MainActivity).addSavedItem("device", cleaned, "ACTIVE")
+                                    }
+                                    newDevice = ""
+                                    showToast("Device linked!")
+                                }
+                            }, shape = RoundedCornerShape(8.dp)) { Text("Link", fontSize = 11.sp) }
                         }
                         Spacer(Modifier.height(4.dp))
                         if (localDevices.isEmpty()) {
@@ -991,7 +1085,13 @@ class MainActivity : ComponentActivity() {
                                     val (name, status) = localDevices[i]
                                     Row(modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f), RoundedCornerShape(8.dp)).padding(horizontal = 10.dp, vertical = 6.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                                         Column(modifier = Modifier.weight(1f)) { Text(name, fontSize = 13.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface); Text(status, fontSize = 9.sp, color = Color.Green, fontWeight = FontWeight.Bold) }
-                                        TextButton(onClick = { localDevices.removeAt(i); showToast("$name disconnected") }) { Text("Disconnect", color = Color.Red, fontSize = 11.sp) }
+                                        TextButton(onClick = {
+                                            localDevices.removeAt(i)
+                                            lifecycleScope.launch(Dispatchers.IO) {
+                                                RoomDatabase.getInstance(this@MainActivity).removeSavedItem("device", name)
+                                            }
+                                            showToast("$name disconnected")
+                                        }) { Text("Disconnect", color = Color.Red, fontSize = 11.sp) }
                                     }
                                 }
                             }
@@ -1007,8 +1107,17 @@ class MainActivity : ComponentActivity() {
             AlertDialog(
                 onDismissRequest = { showClearMemoriesConfirmDialog.value = false },
                 title = { Text("Clear All Memories?", fontWeight = FontWeight.Bold) },
-                text = { Text("This cannot be undone. FRIDAY will forget all learned behaviours.") },
-                confirmButton = { TextButton(onClick = { localMemories.clear(); showClearMemoriesConfirmDialog.value = false; showToast("All memories cleared!") }) { Text("Clear All", color = Color.Red, fontWeight = FontWeight.Bold) } },
+                text = { Text("This cannot be undone. FRIDAY will erase all local learned behaviours.") },
+                confirmButton = {
+                    TextButton(onClick = {
+                        localMemories.clear()
+                        lifecycleScope.launch(Dispatchers.IO) {
+                            RoomDatabase.getInstance(this@MainActivity).clearSavedItems("memory")
+                        }
+                        showClearMemoriesConfirmDialog.value = false
+                        showToast("All memories cleared!")
+                    }) { Text("Clear All", color = Color.Red, fontWeight = FontWeight.Bold) }
+                },
                 dismissButton = { TextButton(onClick = { showClearMemoriesConfirmDialog.value = false }) { Text("Cancel") } }
             )
         }
@@ -1019,87 +1128,39 @@ class MainActivity : ComponentActivity() {
                 onDismissRequest = { showDisconnectDevicesConfirmDialog.value = false },
                 title = { Text("Disconnect All Devices?", fontWeight = FontWeight.Bold) },
                 text = { Text("This will terminate active sync sessions on all linked devices.") },
-                confirmButton = { TextButton(onClick = { localDevices.clear(); showDisconnectDevicesConfirmDialog.value = false; showToast("All devices disconnected!") }) { Text("Disconnect All", color = Color.Red, fontWeight = FontWeight.Bold) } },
+                confirmButton = {
+                    TextButton(onClick = {
+                        localDevices.clear()
+                        lifecycleScope.launch(Dispatchers.IO) {
+                            RoomDatabase.getInstance(this@MainActivity).clearSavedItems("device")
+                        }
+                        WebSocketManager.getInstance().disconnect()
+                        showDisconnectDevicesConfirmDialog.value = false
+                        showToast("All devices disconnected!")
+                    }) { Text("Disconnect All", color = Color.Red, fontWeight = FontWeight.Bold) }
+                },
                 dismissButton = { TextButton(onClick = { showDisconnectDevicesConfirmDialog.value = false }) { Text("Cancel") } }
             )
         }
 
         // Explain stress
         if (showExplainStressDialog.value) {
+            val sessionMins = ((System.currentTimeMillis() - sessionStartTimeMs) / 60_000L).coerceAtLeast(0L)
             AlertDialog(
                 onDismissRequest = { showExplainStressDialog.value = false },
                 title = { Text("Stress Analysis", fontWeight = FontWeight.Black) },
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("FRIDAY evaluates stress via three signals:", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        Text("FRIDAY evaluates stress via four signals:", fontWeight = FontWeight.Bold, fontSize = 13.sp)
                         Text("① App Switching — ${appSwitchesCount.value} switches. High frequency indicates divided focus.", fontSize = 12.sp)
                         Text("② Typing Rhythm — ${if (averageTypingCadenceMs.value == 0L) "No input yet" else "${averageTypingCadenceMs.value}ms"}. Outliers indicate fatigue or urgency.", fontSize = 12.sp)
                         Text("③ Notification Density — ${notificationsCount.value} interrupts. High volume causes chronic cognitive load.", fontSize = 12.sp)
+                        Text("④ Screen Session — ${sessionMins}m elapsed in current window.", fontSize = 12.sp)
                         Spacer(Modifier.height(6.dp))
-                        Text("Current index: ${stressScore.value}% — ${when { stressScore.value >= 75 -> "Elevated. Enable Focus Mode to suppress notifications."; stressScore.value >= 50 -> "Moderate. Try reducing multitasking."; else -> "Optimal. Great steady focus!" }}", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface)
+                        Text("Current index: ${stressScore.value}% — ${when { stressScore.value >= 75 -> "Elevated. Enable Focus Mode to suppress notifications."; stressScore.value >= 50 -> "Moderate. Try reducing multitasking."; else -> "Optimal. Steady focus." }}", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface)
                     }
                 },
                 confirmButton = { TextButton(onClick = { showExplainStressDialog.value = false }) { Text("Close", fontWeight = FontWeight.Bold) } }
-            )
-        }
-
-        // User Consent Dialog for 2.3 GB Neural Model Download
-        if (showConsentDialog.value) {
-            AlertDialog(
-                onDismissRequest = { showConsentDialog.value = false },
-                title = { Text("Download On-Device Neural AI?", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface) },
-                text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            "The Phi-3 Mini INT4 model requires approximately 2.3 GB of storage. It enables offline generative intelligence when the Compute Hub is unreachable.",
-                            fontSize = 13.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Text(
-                            "A Wi-Fi connection is strongly recommended before downloading to avoid mobile data limits.",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                    }
-                },
-                confirmButton = {
-                    Button(
-                        onClick = {
-                            showConsentDialog.value = false
-                            isDownloadingModel.value = true
-                            downloadProgress.value = 0f
-                            val resolvedHub = if (hubIp.value.isNotEmpty()) hubIp.value else DiscoveryManager.getResolvedHubIp()
-                            LocalFallbackEngine.downloadModel(
-                                context = this@MainActivity,
-                                hubIp = resolvedHub,
-                                onProgress = { p ->
-                                    downloadProgress.value = p
-                                },
-                                onComplete = {
-                                    isDownloadingModel.value = false
-                                    isModelDownloadedState.value = true
-                                    CoroutineScope(Dispatchers.IO).launch {
-                                        LocalFallbackEngine.initializeEngine(this@MainActivity)
-                                    }
-                                    showToast("Neural model downloaded and ready!")
-                                },
-                                onError = { err ->
-                                    isDownloadingModel.value = false
-                                    downloadProgress.value = 0f
-                                    showToast("Download failed: $err")
-                                }
-                            )
-                        }
-                    ) {
-                        Text("Agree & Download (2.3 GB)")
-                    }
-                },
-                dismissButton = {
-                    TextButton(onClick = { showConsentDialog.value = false }) {
-                        Text("Cancel")
-                    }
-                }
             )
         }
     }

@@ -19,15 +19,25 @@ android {
         versionName = "1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
 
-        ndk {
-            abiFilters += listOf("arm64-v8a")
+    signingConfigs {
+        val ksPath = System.getenv("FRIDAY_KEYSTORE_PATH")
+        if (!ksPath.isNullOrBlank()) {
+            create("release") {
+                storeFile = file(ksPath)
+                storePassword = System.getenv("FRIDAY_KEYSTORE_PASSWORD") ?: ""
+                keyAlias = System.getenv("FRIDAY_KEY_ALIAS") ?: ""
+                keyPassword = System.getenv("FRIDAY_KEY_PASSWORD") ?: ""
+            }
         }
     }
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -41,6 +51,10 @@ android {
     buildFeatures {
         compose = true
     }
+    // Shared model spec (src/shared) is read by both the app and the Python hub. Java resources
+    // (not assets) so plain JVM unit tests load it the same way as the app.
+    sourceSets["main"].resources.srcDir("../../shared")
+    packaging { resources { excludes += "ml_parity_cases.json" } }
 }
 
 dependencies {
@@ -56,6 +70,7 @@ dependencies {
     implementation(libs.androidx.compose.icons.extended)
     implementation(libs.androidx.health.connect)
     testImplementation(libs.junit)
+    testImplementation("org.json:json:20240303")
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
     androidTestImplementation(platform(libs.androidx.compose.bom))
@@ -63,7 +78,4 @@ dependencies {
     debugImplementation(libs.androidx.compose.ui.tooling)
     debugImplementation(libs.androidx.compose.ui.test.manifest)
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
-
-    // ONNX Runtime Mobile for local Phi-3 Mini INT4 fallback inference
-    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.18.0")
 }

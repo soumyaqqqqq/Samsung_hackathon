@@ -41,7 +41,11 @@ object BatteryOptimizer {
             addAction(Intent.ACTION_POWER_CONNECTED)
             addAction(Intent.ACTION_POWER_DISCONNECTED)
         }
-        context.registerReceiver(receiver, filter)
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+            context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            context.registerReceiver(receiver, filter)
+        }
         batteryReceiver = receiver
         Log.i(TAG, "Dynamic battery state broadcast receiver registered.")
     }
@@ -117,6 +121,7 @@ object BatteryOptimizer {
     private fun toggleSystemSenses(context: Context, enableAccessibility: Boolean) {
         // Broadcast state changes internally so that listeners can automatically adjust sampling frequencies
         val intent = Intent("com.friday.node.BATTERY_MODE_CHANGED").apply {
+            setPackage(context.packageName)
             putExtra("enable_accessibility", enableAccessibility)
             putExtra("current_mode", currentMode.name)
         }

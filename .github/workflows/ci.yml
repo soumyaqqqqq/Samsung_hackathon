@@ -1,0 +1,45 @@
+name: FRIDAY CI
+
+on:
+  push:
+    branches: [ main, fix/critical-bugs ]
+  pull_request:
+
+jobs:
+  backend-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install backend dependencies
+        run: pip install -r src/backend/requirements.txt
+      - name: Run backend unit tests
+        run: python -m unittest discover -s src/backend/test -v
+
+  extension-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Check extension JS syntax
+        run: |
+          node --check src/laptop/config.js
+          node --check src/laptop/background.js
+          node --check src/laptop/content.js
+
+  android-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Run Android debug unit tests
+        working-directory: src/android
+        run: ./gradlew :app:testDebugUnitTest --no-daemon

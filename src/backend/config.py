@@ -6,6 +6,7 @@ Agent registry, thresholds, mode settings, environment config.
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -14,9 +15,32 @@ from dotenv import load_dotenv
 load_dotenv()
 
 
+def as_float(val: Any, default: float = 0.0) -> float:
+    """Safely coerce nullable/mixed JSON values to float."""
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def as_int(val: Any, default: int = 0) -> int:
+    """Safely coerce nullable/mixed JSON values to int."""
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
 # ──────────────────────────────────────────────────────────────────────────────
 # Settings
 # ──────────────────────────────────────────────────────────────────────────────
+
+
+DEFAULT_HMAC_SECRET = "friday-dev-secret-change-in-prod"
 
 
 @dataclass
@@ -26,10 +50,27 @@ class Settings:
     DEBUG: bool = os.getenv("DEBUG", "false").lower() == "true"
 
     # Security
-    HMAC_SECRET: str = os.getenv(
-        "FRIDAY_HMAC_SECRET", "friday-dev-secret-change-in-prod"
+    HMAC_SECRET: str = os.getenv("FRIDAY_HMAC_SECRET", "").strip() or DEFAULT_HMAC_SECRET
+    # On by default: Android frames must carry a valid hmac_signature.
+    ENFORCE_HMAC: bool = os.getenv("ENFORCE_HMAC", "true").lower() == "true"
+    EXTENSION_ID: str = os.getenv("FRIDAY_EXTENSION_ID", "").strip()
+    MAX_VOICE_AUDIO_BYTES: int = int(
+        os.getenv("MAX_VOICE_AUDIO_BYTES", str(10 * 1024 * 1024))
     )
-    ENFORCE_HMAC: bool = os.getenv("ENFORCE_HMAC", "false").lower() == "true"
+
+    @property
+    def hmac_secret_is_default(self) -> bool:
+        """The public default secret authenticates nobody: LAN clients are refused while it is set."""
+        return not self.HMAC_SECRET or self.HMAC_SECRET == DEFAULT_HMAC_SECRET
+
+    @property
+    def allowed_origin_regex(self) -> str:
+        ext_pattern = (
+            re.escape(self.EXTENSION_ID)
+            if re.fullmatch(r"[a-z]{32}", self.EXTENSION_ID)
+            else r"[a-z]{32}"
+        )
+        return rf"^(chrome-extension://{ext_pattern}|https?://(localhost|127\.0\.0\.1)(:\d+)?)$"
 
     # Storage paths
     SQLITE_PATH: str = os.getenv(
@@ -40,15 +81,16 @@ class Settings:
         "CHROMA_PATH",
         os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "chroma"),
     )
+    ENCRYPTION_KEY_PATH: str = os.getenv(
+        "ENCRYPTION_KEY_PATH",
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", ".friday_enc.key"),
+    )
 
     # Ollama / LLM
     OLLAMA_BASE_URL: str = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
     PRIMARY_LLM_MODEL: str = os.getenv("PRIMARY_MODEL", "llama3.1:8b")
     FALLBACK_LLM_MODEL: str = os.getenv("FALLBACK_MODEL", "phi3:mini")
     LLM_TIMEOUT: float = float(os.getenv("LLM_TIMEOUT", "90.0"))
-
-    # ChromaDB embedding model (sentence-transformers, runs locally)
-    EMBEDDING_MODEL: str = os.getenv("EMBEDDING_MODEL", "all-MiniLM-L6-v2")
 
     # Decision threshold — responses below this score are silenced
     RESPONSE_SCORE_THRESHOLD: float = float(os.getenv("SCORE_THRESHOLD", "40.0"))
@@ -66,6 +108,10 @@ class Settings:
             self.SQLITE_PATH = os.path.abspath(os.path.join(base_dir, self.SQLITE_PATH))
         if not os.path.isabs(self.CHROMA_PATH):
             self.CHROMA_PATH = os.path.abspath(os.path.join(base_dir, self.CHROMA_PATH))
+        if not os.path.isabs(self.ENCRYPTION_KEY_PATH):
+            self.ENCRYPTION_KEY_PATH = os.path.abspath(
+                os.path.join(base_dir, self.ENCRYPTION_KEY_PATH)
+            )
 
 
 settings = Settings()
@@ -155,6 +201,11 @@ ROUTING_RULES: list[dict[str, Any]] = [
         "priority": 1,
     },
     {
+        "condition": "notification_overload",  # notif_count >= NOTIF_OVERLOAD_THRESHOLD or app_switches >= APP_SWITCH_OVERLOAD
+        "agents": ["notif", "memory", "decision"],
+        "priority": 2,
+    },
+    {
         "condition": "task_active",  # active_task present
         "agents": ["task", "memory", "decision"],
         "priority": 3,
@@ -200,7 +251,6 @@ class StressLevel:
 
 NOTIF_OVERLOAD_THRESHOLD = 10  # notifications in current session
 APP_SWITCH_OVERLOAD = 15  # app switches per session
-TYPO_RATE_THRESHOLD = 0.07  # typo rate indicating stress
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -217,6 +267,6 @@ class BatteryMode:
     def from_level(level: int) -> str:
         if level < 20:
             return BatteryMode.GHOST
-        if level < 60:
+        if level <= 60:
             return BatteryMode.AWARE
         return BatteryMode.ACTIVE

@@ -9,6 +9,8 @@ import logging
 from datetime import datetime, timezone
 from typing import Any
 
+from config import as_int
+
 logger = logging.getLogger("friday.agent.context")
 
 # Map known location strings to descriptive contexts
@@ -37,18 +39,18 @@ class ContextAgent:
         db,
         chroma,
     ) -> dict[str, Any]:
-        sensor  = ctx.get("sensor_data", {})
-        meta    = ctx.get("metadata",    {})
+        sensor  = ctx.get("sensor_data") or {}
+        meta    = ctx.get("metadata") or {}
 
-        location_raw = sensor.get("location", "unknown").lower()
+        location_raw = str(sensor.get("location") or "unknown").lower()
         location_profile = _LOCATION_PROFILES.get(location_raw, _LOCATION_PROFILES["unknown"])
 
         # Time context
         time_context = self._time_context(meta.get("timestamp"))
 
         # Battery context
-        battery  = sensor.get("battery_level", 100)
-        charging = sensor.get("is_charging", False)
+        battery  = as_int(sensor.get("battery_level"), 100)
+        charging = bool(sensor.get("is_charging", False))
         battery_note = self._battery_note(battery, charging)
 
         # Anomaly detection: is user behaving unusually for this location?
@@ -73,12 +75,18 @@ class ContextAgent:
 
     # ──────────────────────────────────────────────────────────────────────────
 
-    def _time_context(self, timestamp_str: str | None) -> dict:
+    def _time_context(self, timestamp_val: str | int | float | None) -> dict:
+        ts: datetime
         try:
-            ts = datetime.fromisoformat(
-                (timestamp_str or "").replace("Z", "+00:00")
-            )
-        except (ValueError, TypeError):
+            if isinstance(timestamp_val, (int, float)):
+                # Epoch milliseconds vs seconds
+                epoch_sec = timestamp_val / 1000.0 if timestamp_val > 1e11 else float(timestamp_val)
+                ts = datetime.fromtimestamp(epoch_sec, tz=timezone.utc)
+            elif isinstance(timestamp_val, str) and timestamp_val.strip():
+                ts = datetime.fromisoformat(timestamp_val.strip().replace("Z", "+00:00"))
+            else:
+                ts = datetime.now(timezone.utc)
+        except (ValueError, TypeError, OverflowError, OSError):
             ts = datetime.now(timezone.utc)
 
         hour = ts.hour
@@ -110,7 +118,7 @@ class ContextAgent:
         Simple rule: if app_switches are very high for a 'low noise' location
         (library, home) the user might be distracted or anxious.
         """
-        app_switches = sensor.get("app_switches", 0)
+        app_switches = as_int(sensor.get("app_switches"), 0)
         noise_level  = profile.get("noise_level", "unknown")
 
         if noise_level == "low" and app_switches >= 10:

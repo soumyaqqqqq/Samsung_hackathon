@@ -1,3 +1,6 @@
+# Assistant rules
+CLAUDE.md
+
 # Virtual environment
 .venv/
 venv/
@@ -27,8 +30,6 @@ pip-delete-this-directory.txt
 *.db-shm
 *.db-wal
 *.db-journal
-*.db-wal
-*.db-shm
 .env
 .env.local
 .env.*.local
@@ -72,7 +73,6 @@ src/backend/scripts/
 # macOS
 .DS_Store
 .AppleDouble
-backend/whisper.cpp/build/
 .LSOverride
 
 # Linux
@@ -96,7 +96,6 @@ yarn.lock
 *.swp
 *.swo
 *~
-.DS_Store
 Thumbs.db
 
 # Logs

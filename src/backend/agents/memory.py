@@ -8,23 +8,17 @@ them as enriched memory into subsequent agents.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
-from config import settings
+from config import as_float, as_int, settings
 
 logger = logging.getLogger("friday.agent.memory")
 
 
 class MemoryAgent:
-    """
-    Semantic memory retrieval agent.
-
-    1. Builds a query string from the current ContextObject.
-    2. Queries ChromaDB for the most similar past episodes.
-    3. Calculates a memory alignment score.
-    4. Returns retrieved episodes for injection into subsequent agents.
-    """
+    """Semantic memory retrieval agent."""
 
     async def run(
         self,
@@ -33,31 +27,31 @@ class MemoryAgent:
         db,
         chroma,
     ) -> dict[str, Any]:
-        state = ctx.get("user_state", {})
-        sensor = ctx.get("sensor_data", {})
+        state = ctx.get("user_state") or {}
+        sensor = ctx.get("sensor_data") or {}
 
-        # Build query text from current context
         query = self._build_query(state, sensor)
 
-        # Retrieve similar memories
-        memories = chroma.query_memories(
-            query_text=query,
-            n_results=settings.MAX_MEMORY_RESULTS,
-        )
+        memories: list[dict] = []
+        if chroma is not None:
+            memories = await asyncio.to_thread(
+                chroma.query_memories,
+                query_text=query,
+                n_results=settings.MAX_MEMORY_RESULTS,
+            )
 
-        # Score alignment
         alignment_score = self._alignment_score(memories)
-
-        # Build memory context for prompt injection
         memory_context = self._build_context_text(memories)
 
         logger.info(
-            f"MemoryAgent → retrieved {len(memories)} memories, "
-            f"alignment={alignment_score:.1f}"
+            "MemoryAgent → retrieved %d memories, alignment=%.1f",
+            len(memories),
+            alignment_score,
         )
 
         return {
             "memories": memories,
+            "has_memories": bool(memories),
             "alignment_score": alignment_score,
             "memory_context": memory_context,
         }
@@ -70,35 +64,29 @@ class MemoryAgent:
         """Compose a descriptive query string for vector similarity search."""
         parts = []
 
-        label = state.get("emotion_label", "unknown")
-        location = sensor.get("location", "unknown")
-        stress = state.get("stress_score", 0)
+        label = state.get("emotion_label") or "unknown"
+        location = sensor.get("location") or "unknown"
+        stress = as_int(state.get("stress_score"), 0)
 
         parts.append(f"emotion:{label}")
         parts.append(f"location:{location}")
-        parts.append(f"stress:{int(stress)}")
+        parts.append(f"stress:{stress}")
 
-        if sensor.get("notification_count", 0) >= 10:
+        if as_int(sensor.get("notification_count"), 0) >= 10:
             parts.append("notification_overload")
 
-        if sensor.get("app_switches", 0) >= 15:
+        if as_int(sensor.get("app_switches"), 0) >= 15:
             parts.append("app_switching_high")
 
         return " ".join(parts)
 
     def _alignment_score(self, memories: list[dict]) -> float:
-        """
-        Score 0–100 based on similarity of top memory.
-        ChromaDB returns distances (lower = closer). We invert.
-        """
+        """Score 0–100 based on similarity of top memory."""
         if not memories:
             return 0.0
 
         top_distance = memories[0].get("distance", 1.0)
-
-        # distance is cosine distance 0–2; 0 = identical
         score = max(0.0, (1.0 - top_distance / 2.0)) * 100
-
         return round(score, 2)
 
     def _build_context_text(self, memories: list[dict]) -> str:
@@ -107,15 +95,10 @@ class MemoryAgent:
             return "No relevant past episodes found."
 
         lines = []
-
         for i, mem in enumerate(memories[:3], start=1):
             text = mem.get("text", "")
             dist = mem.get("distance", 1.0)
-
             similarity = round((1.0 - dist / 2.0) * 100)
-
-            lines.append(
-                f"{i}. [{similarity}% match] {text}"
-            )
+            lines.append(f"{i}. [{similarity}% match] {text}")
 
         return "Relevant past episodes:\n" + "\n".join(lines)
