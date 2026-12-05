@@ -26,12 +26,12 @@ class ModelStore(private val repo: MlRepository, private val spec: ModelSpec) {
     }
 
     @Synchronized
-    fun onLabel(label: Int, now: Long): Boolean {
+    fun onLabel(choice: CheckIn.Choice, now: Long): Boolean {
         val last = repo.lastLabelTs()
         if (last != null && now - last < spec.labelIntervalMin * 60_000L) return false
-        val sample = repo.labelLatestSample(label, "checkin", now) ?: return false
+        val sample = repo.labelLatestSample({ CheckIn.labelFor(choice, it.p) }, "checkin", now) ?: return false
         val (w, b) = activeWeights()
-        val (nw, nb) = OnlineTrainer.step(w, b, sample.features, label, spec)
+        val (nw, nb) = OnlineTrainer.step(w, b, sample.features, sample.label!!, spec)
         save(MlModel("local-$now", spec.specVersion, nw, nb, "local", now, null, true))
         return true
     }
@@ -62,6 +62,8 @@ class ModelStore(private val repo: MlRepository, private val spec: ModelSpec) {
     @Synchronized
     fun reset() {
         repo.clearModels()
+        repo.clearSamples() // "forgets your check-ins"; the hub copy is removed via ML_RESET
+
         cached = null
     }
 

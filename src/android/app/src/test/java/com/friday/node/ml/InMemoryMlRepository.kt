@@ -8,10 +8,10 @@ class InMemoryMlRepository : MlRepository {
 
     override fun insertSample(s: MlSample) { samples[s.id] = s }
 
-    override fun labelLatestSample(label: Int, source: String, now: Long): MlSample? {
+    override fun labelLatestSample(labelFor: (MlSample) -> Int, source: String, now: Long): MlSample? {
         val s = samples.values.filter { it.label == null && it.ts >= now - MlRepository.LABEL_WINDOW_MS }
             .maxByOrNull { it.ts } ?: return null
-        return s.withLabel(label, source).also { samples[s.id] = it; lastLabel = now }
+        return s.withLabel(labelFor(s), source).also { samples[s.id] = it; lastLabel = now }
     }
 
     override fun lastLabelTs() = lastLabel
@@ -50,4 +50,5 @@ class InMemoryMlRepository : MlRepository {
     }
 
     override fun clearModels() = models.clear()
+    override fun clearSamples() = samples.clear()
 }

@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -369,6 +370,7 @@ class FastAPIEndpointTests(unittest.TestCase):
                     err_fb = ws.receive_json()
                     self.assertIn("error", err_fb)
 
+                    payload["sig_ts"] = int(time.time())
                     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
                     sig = hmac.new(settings.HMAC_SECRET.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
                     signed_payload = {**payload, "hmac_signature": sig}
@@ -379,7 +381,11 @@ class FastAPIEndpointTests(unittest.TestCase):
                     self.assertEqual(card["type"], "FRIDAY_CARD")
 
                     # Send a batch summary sync after telemetry so the server finishes persisting before disconnect
-                    ws.send_json({"type": "BATCH_SUMMARY_REQUEST", "raw_payload": "2 updates from Calendar"})
+                    # Every frame must be signed now, not only the first one.
+                    batch = {"type": "BATCH_SUMMARY_REQUEST", "raw_payload": "2 updates from Calendar", "sig_ts": int(time.time())}
+                    batch_canon = json.dumps(batch, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                    batch["hmac_signature"] = hmac.new(settings.HMAC_SECRET.encode("utf-8"), batch_canon, hashlib.sha256).hexdigest()
+                    ws.send_json(batch)
                     digest = ws.receive_json()
                     self.assertEqual(digest["type"], "INACTIVITY_DIGEST_RESPONSE")
 

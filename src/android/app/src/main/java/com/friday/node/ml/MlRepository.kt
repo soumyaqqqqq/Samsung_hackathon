@@ -33,8 +33,8 @@ class MlModel(
 /** Storage for on-device training samples and model versions. */
 interface MlRepository {
     fun insertSample(s: MlSample)
-    /** Labels the newest unlabelled sample from the last [LABEL_WINDOW_MS]; null if there is none. */
-    fun labelLatestSample(label: Int, source: String, now: Long): MlSample?
+    /** Labels the newest unlabelled sample from the last [LABEL_WINDOW_MS] with [labelFor] of it; null if none. */
+    fun labelLatestSample(labelFor: (MlSample) -> Int, source: String, now: Long): MlSample?
     fun lastLabelTs(): Long?
     fun labelledSamples(): List<MlSample>
     fun samplesByIds(ids: List<String>): List<MlSample>
@@ -46,6 +46,7 @@ interface MlRepository {
     fun saveModel(m: MlModel, activate: Boolean)
     fun previousModel(): MlModel?
     fun clearModels()
+    fun clearSamples()
 
     companion object {
         const val LABEL_WINDOW_MS = 15 * 60 * 1000L
@@ -112,9 +113,10 @@ class SqliteMlRepository(private val db: () -> SQLiteDatabase) : MlRepository {
     }
 
     @Synchronized
-    override fun labelLatestSample(label: Int, source: String, now: Long): MlSample? {
+    override fun labelLatestSample(labelFor: (MlSample) -> Int, source: String, now: Long): MlSample? {
         val s = samples("label IS NULL AND ts >= ?", arrayOf((now - MlRepository.LABEL_WINDOW_MS).toString()),
             "ORDER BY ts DESC LIMIT 1").firstOrNull() ?: return null
+        val label = labelFor(s)
         db().update("ml_samples", ContentValues().apply {
             put("label", label); put("label_source", source)
         }, "id = ?", arrayOf(s.id))
@@ -175,4 +177,7 @@ class SqliteMlRepository(private val db: () -> SQLiteDatabase) : MlRepository {
 
     @Synchronized
     override fun clearModels() { db().delete("ml_models", null, null) }
+
+    @Synchronized
+    override fun clearSamples() { db().delete("ml_samples", null, null) }
 }

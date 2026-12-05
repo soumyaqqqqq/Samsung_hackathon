@@ -486,8 +486,7 @@ fun MindTab(
     onToggleFocusMode: () -> Unit,
     onToggleReduceInterrupt: () -> Unit,
     onExplainStress: () -> Unit,
-    onCheckIn: (com.friday.node.ml.CheckIn.Choice) -> Unit = {},
-    scoreSource: String = ""
+    onCheckIn: (com.friday.node.ml.CheckIn.Choice) -> Unit = {}
 ) {
     val subtitleText = when {
         stress == 0 -> "Learning routine..."
@@ -586,9 +585,6 @@ fun MindTab(
                 BiometricMetricItem("Social Load", if (notificationsCount == 0) "0%" else "${socialScore.toInt()}%", when { notificationsCount == 0 -> "Quiet"; socialScore >= 60 -> "Demanding"; else -> "Introvert" })
             }
             Spacer(Modifier.height(8.dp))
-            if (scoreSource.isNotEmpty()) {
-                Text("Score source: $scoreSource", fontSize = 10.sp, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
             Text("Does this feel right?", fontSize = 11.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurfaceVariant)
             val checkInEnabled = confidencePercentage != "Learning..."
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {

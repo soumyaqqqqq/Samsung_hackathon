@@ -20,22 +20,22 @@ class ModelStoreTest {
     fun labelRateLimited() {
         val now = 1_000_000_000L
         val (store, repo) = storeWithSample(now)
-        assertTrue(store.onLabel(1, now))
+        assertTrue(store.onLabel(CheckIn.Choice.MORE_STRESSED, now))
         repo.insertSample(MlSample("s2", now + min, DoubleArray(14), BooleanArray(14) { true }, 0.4, null, null, false))
-        assertFalse(store.onLabel(1, now + 2 * min))
-        assertTrue(store.onLabel(1, now + 16 * min))
+        assertFalse(store.onLabel(CheckIn.Choice.MORE_STRESSED, now + 2 * min))
+        assertTrue(store.onLabel(CheckIn.Choice.MORE_STRESSED, now + 16 * min))
     }
 
     @Test
     fun noSampleMeansNoLabel() {
-        assertFalse(ModelStore(InMemoryMlRepository(), spec).onLabel(1, 5L))
+        assertFalse(ModelStore(InMemoryMlRepository(), spec).onLabel(CheckIn.Choice.CALMER, 5L))
     }
 
     @Test
     fun labelUpdatesActiveModel() {
         val now = 1_000_000_000L
         val (store, repo) = storeWithSample(now)
-        store.onLabel(1, now)
+        store.onLabel(CheckIn.Choice.MORE_STRESSED, now)
         val (w, _) = store.activeWeights()
         assertFalse(w.contentEquals(spec.defaultWeights))
         assertEquals("local", repo.activeModel()?.source)
@@ -45,7 +45,7 @@ class ModelStoreTest {
     fun resetReturnsDefaults() {
         val now = 1_000_000_000L
         val (store, _) = storeWithSample(now)
-        store.onLabel(1, now)
+        store.onLabel(CheckIn.Choice.MORE_STRESSED, now)
         store.reset()
         val (w, b) = store.activeWeights()
         assertArrayEquals(spec.defaultWeights, w, 0.0)
@@ -124,5 +124,23 @@ class ModelStoreTest {
         assertEquals(AcceptResult.REJECTED_SPEC, store.considerHubUpdate(bad, 0))
         val inf = HubModelUpdate("hub-inf", spec.specVersion, weights(1.0), Double.POSITIVE_INFINITY, (0 until 6).map { "h$it" }, 1000)
         assertEquals(AcceptResult.REJECTED_SPEC, store.considerHubUpdate(inf, 0))
+    }
+
+    @Test
+    fun aboutRightUsesTheLabelledSamplesOwnScore() {
+        val now = 1_000_000_000L
+        val repo = InMemoryMlRepository()
+        repo.insertSample(MlSample("low", now - min, DoubleArray(14), BooleanArray(14) { true }, 0.2, null, null, false))
+        ModelStore(repo, spec).onLabel(CheckIn.Choice.ABOUT_RIGHT, now)
+        assertEquals(0, repo.samplesByIds(listOf("low")).single().label)
+    }
+
+    @Test
+    fun resetForgetsCheckIns() {
+        val now = 1_000_000_000L
+        val (store, repo) = storeWithSample(now)
+        store.onLabel(CheckIn.Choice.MORE_STRESSED, now)
+        store.reset()
+        assertTrue(repo.labelledSamples().isEmpty())
     }
 }

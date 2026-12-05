@@ -4,9 +4,10 @@ package com.friday.node.ml
 object CheckIn {
     enum class Choice { CALMER, ABOUT_RIGHT, MORE_STRESSED }
 
-    fun labelFor(choice: Choice, displayedScore: Int): Int = when (choice) {
+    /** [p] is the labelled sample's own model probability, so "About right" confirms that window's call. */
+    fun labelFor(choice: Choice, p: Double): Int = when (choice) {
         Choice.CALMER -> 0
         Choice.MORE_STRESSED -> 1
-        Choice.ABOUT_RIGHT -> if (displayedScore >= StressBands.ELEVATED) 1 else 0
+        Choice.ABOUT_RIGHT -> if (p >= 0.5) 1 else 0
     }
 }

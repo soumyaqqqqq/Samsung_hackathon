@@ -21,3 +21,24 @@ class CanonicalJsonFloatTest {
         assertEquals("{\"n\":42}", CryptoUtils.canonicalJson(JSONObject().put("n", 42)))
     }
 }
+
+class HubMessageSignatureTest {
+    // Signed by Python json.dumps(sort_keys, compact) + HMAC with the default secret.
+    private val hubSigned = """{"type":"MODEL_UPDATE","version":"hub-d1-1","spec_version":1,"weights":[0.0005,1e-05,-1.5],"bias":-0.25,"holdout_ids":["a","b"],"trained_until_ts":1700000000000,"hmac_signature":"d7dc02459b62ed42c080194d0688d99194189694e8c304c65a5bb183343150a0"}"""
+
+    @Test
+    fun acceptsHubSignature() = org.junit.Assert.assertTrue(CryptoUtils.verifyHubMessage(JSONObject(hubSigned), null))
+
+    @Test
+    fun rejectsTamperedOrUnsigned() {
+        org.junit.Assert.assertFalse(CryptoUtils.verifyHubMessage(JSONObject(hubSigned).put("bias", 3.0), null))
+        org.junit.Assert.assertFalse(CryptoUtils.verifyHubMessage(JSONObject(hubSigned).apply { remove("hmac_signature") }, null))
+    }
+
+    @Test
+    fun signPayloadAddsFreshTimestamp() {
+        val now = System.currentTimeMillis() / 1000
+        val signed = CryptoUtils.signPayload(JSONObject().put("type", "feedback"), null)
+        org.junit.Assert.assertTrue(kotlin.math.abs(signed.getLong("sig_ts") - now) <= 5)
+    }
+}

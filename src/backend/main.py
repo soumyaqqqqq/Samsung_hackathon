@@ -7,6 +7,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import threading
 import logging
 import re
 import sys
@@ -252,16 +253,20 @@ def get_app_details(package_name: str) -> dict:
     return {"name": name, "icon": "category", "color": "#757575"}
 
 
+# Both histories are updated from worker threads (asyncio.to_thread) and the event loop.
+_recent_lock = threading.Lock()
+
+
 def update_recent_apps(package_name: str):
     if not package_name:
         return
     details = get_app_details(package_name)
     details["timestamp"] = time.time()
-    conn_mgr.recent_apps_history[:] = [
-        app for app in conn_mgr.recent_apps_history if app["name"] != details["name"]
-    ]
-    conn_mgr.recent_apps_history.insert(0, details)
-    conn_mgr.recent_apps_history[:] = conn_mgr.recent_apps_history[:4]
+    with _recent_lock:
+        conn_mgr.recent_apps_history[:] = [
+            app for app in conn_mgr.recent_apps_history if app["name"] != details["name"]
+        ][:3]
+        conn_mgr.recent_apps_history.insert(0, details)
     if db:
         db.upsert_recent_app(
             name=details["name"],
@@ -288,11 +293,11 @@ def update_recent_tabs(title: str, url: str):
         "link": url,
         "timestamp": time.time(),
     }
-    conn_mgr.recent_tabs_history[:] = [
-        tab for tab in conn_mgr.recent_tabs_history if tab["link"] != url
-    ]
-    conn_mgr.recent_tabs_history.insert(0, details)
-    conn_mgr.recent_tabs_history[:] = conn_mgr.recent_tabs_history[:3]
+    with _recent_lock:
+        conn_mgr.recent_tabs_history[:] = [
+            tab for tab in conn_mgr.recent_tabs_history if tab["link"] != url
+        ][:2]
+        conn_mgr.recent_tabs_history.insert(0, details)
     if db:
         db.upsert_recent_tab(
             title=title,
@@ -549,6 +554,13 @@ def verify_hmac(payload_bytes: bytes, signature: str) -> bool:
         hashlib.sha256,
     ).hexdigest()
     return hmac.compare_digest(expected, signature)
+
+
+def _sign_outgoing(msg: dict) -> dict:
+    """Sign hub→phone ML messages so the phone can reject injected models/scores (same canonical form)."""
+    canonical = json.dumps(msg, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    sig = hmac.new(settings.HMAC_SECRET.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+    return {**msg, "hmac_signature": sig}
 
 
 def _handle_ml_sync(data: dict) -> dict:
@@ -1126,35 +1138,40 @@ async def android_ws(websocket: WebSocket):
             # Authenticate incoming frames before inspecting/acting on any message type.
             sig = data.pop("hmac_signature", None)
             if settings.ENFORCE_HMAC:
-                if isinstance(sig, str) and sig:
-                    canonical_ascii = json.dumps(
-                        data, sort_keys=True, separators=(",", ":")
-                    ).encode("utf-8")
-                    canonical_utf8 = json.dumps(
-                        data, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-                    ).encode("utf-8")
-                    if not (verify_hmac(canonical_ascii, sig) or verify_hmac(canonical_utf8, sig)):
-                        await websocket.send_json({"error": "HMAC verification failed"})
-                        continue
-                    if not ws_authenticated:
-                        ws_authenticated = True
-                        try:
-                            await websocket.send_json(
-                                {
-                                    "type": "LAPTOP_STATUS",
-                                    "laptop_active": len(laptop_connections) > 0,
-                                    "recent_tabs": [
-                                        {"title": tab["title"], "url": tab["url"], "link": tab["link"]}
-                                        for tab in recent_tabs_history[:3]
-                                    ],
-                                    "timestamp": int(time.time() * 1000),
-                                }
-                            )
-                        except Exception:
-                            pass
-                elif not ws_authenticated:
+                # Every frame must be signed; sig_ts (inside the signed body) bounds replay to a 300 s window.
+                if not (isinstance(sig, str) and sig):
                     await websocket.send_json({"error": "HMAC signature required"})
                     continue
+                canonical_ascii = json.dumps(
+                    data, sort_keys=True, separators=(",", ":")
+                ).encode("utf-8")
+                canonical_utf8 = json.dumps(
+                    data, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+                ).encode("utf-8")
+                if not (verify_hmac(canonical_ascii, sig) or verify_hmac(canonical_utf8, sig)):
+                    await websocket.send_json({"error": "HMAC verification failed"})
+                    continue
+                sig_ts = data.get("sig_ts")
+                if not isinstance(sig_ts, int) or isinstance(sig_ts, bool) or abs(time.time() - sig_ts) > 300:
+                    await websocket.send_json({"error": "HMAC signature expired"})
+                    continue
+                if not ws_authenticated:
+                    ws_authenticated = True
+                    try:
+                        await websocket.send_json(
+                            {
+                                "type": "LAPTOP_STATUS",
+                                "laptop_active": len(laptop_connections) > 0,
+                                "recent_tabs": [
+                                    {"title": tab["title"], "url": tab["url"], "link": tab["link"]}
+                                    for tab in recent_tabs_history[:3]
+                                ],
+                                "timestamp": int(time.time() * 1000),
+                            }
+                        )
+                    except Exception:
+                        pass
+            data.pop("sig_ts", None)
 
             msg_type = data.get("type", "")
             if msg_type == "feedback":
@@ -1292,7 +1309,14 @@ async def android_ws(websocket: WebSocket):
                 if ack.get("ids"):
                     update = await asyncio.to_thread(_maybe_retrain, data.get("device_id"))
                     if update:
-                        await websocket.send_json(update)
+                        await websocket.send_json(_sign_outgoing(update))
+                continue
+
+            if msg_type == "ML_RESET":
+                reset_device = data.get("device_id")
+                if isinstance(reset_device, str) and reset_device and db:
+                    await asyncio.to_thread(ml_store.delete_device, db, reset_device)
+                await websocket.send_json({"type": "ML_RESET_ACK"})
                 continue
 
             ok, reason = validate_context_object(data)
@@ -1314,7 +1338,7 @@ async def android_ws(websocket: WebSocket):
 
             assessment = await asyncio.to_thread(_hub_assessment, device_id, data.get("user_state") or {})
             if assessment:
-                await websocket.send_json(assessment)
+                await websocket.send_json(_sign_outgoing(assessment))
 
             sensor = data.get("sensor_data") or {}
             focused_app = sensor.get("focused_app")

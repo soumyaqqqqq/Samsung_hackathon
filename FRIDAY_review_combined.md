@@ -46,7 +46,7 @@
 |---|---|---|---|---|
 | A1 | Add a "Hub secret" field in Android Settings that calls the existing `CryptoUtils.setHubHmacSecret` | `CryptoUtils.kt:111`, `MainScreens.kt` / `MainActivity.kt` | Pair a device with a non-default secret; frames are accepted | CR-2, R-6, S-5, IR-3, cd-1 |
 | A2 | Make the hub refuse non-loopback authentication while the secret is still the default, and default `ENFORCE_HMAC` to on. **Ship together with A1**, or every phone connection breaks. | `config.py:50-53`, `main.py:108-127, 998` | New test: default secret plus a non-loopback client returns 401/403; `python -m unittest discover -s src/backend/test -v` | IC-3, CR-6, R-7, S-4, IR-4, cd-3 |
-| A3 | Remove `/home/nirvik/...` (line 3) and the `file:///` link (line 132) from `ISSUES.md`. `README.md:23` publishes the file. | `ISSUES.md` | `grep -n '/home/' ISSUES.md` returns nothing | S-1, C-8, structural-1-11 |
+| A3 | Remove `<absolute home path>` (line 3) and the `file:///` link (line 132) from `ISSUES.md`. `README.md:23` publishes the file. | `ISSUES.md` | `grep -n '/home/' ISSUES.md` returns nothing | S-1, C-8, structural-1-11 |
 | A4 | Rewrite the top of `ISSUES.md`: one sentence on what FRIDAY is, a link to `project_architecture.md`, a three-line decision record (Track A chosen, Track B deferred), and the threat model ("single user, trusted home Wi-Fi") | `ISSUES.md:1-27` | A new reader can say what is open | ZO-1, ZO-3, C-1, C-2, CR-1, S-2 |
 | A5 | Restructure `ISSUES.md`:<br>• The body lists **only open items**, grouped by component, with stable IDs (B#, M#, R#, N#) and symbol references instead of line numbers.<br>• Fixed items move to a single "Resolved" table, one evidence pointer each.<br>• Statuses: Open / Fixed / Accepted for demo. | `ISSUES.md` | Every item has a status | ZO-1/2/5, IC-4, structural-1-1/1-5, R-1, S-3 |
 | A6 | Replace §5 with the open-work plan (Appendix E, "Proposed replacement for Section 5"), giving each step its files and verification command | `ISSUES.md:180-188` | Each step names a test or command | IR-1, IR-2, IR-5 |
@@ -363,7 +363,7 @@ Checked again in the main session against the code:
 - **Fix:** State the target (a single-LAN demo or a distributed product). Defer §3 #4-#5 unless that target requires them.
 
 #### ZO-7 🟢 Nit — Smaller accuracy problems
-- `ISSUES.md:132` uses an absolute `file:///home/nirvik/...` link, while every other link is relative.
+- `ISSUES.md:132` uses an absolute `file://<absolute home path>` link, while every other link is relative.
 - Major 6 bundles five separate defects, so they cannot be closed one at a time.
 
 **Limits of this review:** the reviewer did not check B9–B13, Majors 3–5 and 7–13, or most Nits against the code item by item.
@@ -676,7 +676,7 @@ The main session checked the new security findings against the code:
 
 
 - **Target:** the full `ISSUES.md`, unchanged since Stage 5.
-- **Context:** the 43 linked files, plus `zoom_out_report.md`, `comprehension_report.md` and `critic_report.md`.
+- **Context:** the 43 linked files, plus the Stage 5–7 reports (Appendices A–C).
 - **Reviewer:** `egm-zoom-out` (zoom-out standard), running in a fresh context.
 - **Verdict:** **Fail.** The Stage 5 diagnosis still holds. Several fixes proposed in Stages 5–7 go beyond what a hackathon project running one demo on a trusted LAN needs. The fix that actually resolves the problem is smaller.
 
@@ -720,7 +720,7 @@ The main session checked the new security findings against the code:
 
 | # | Sev | Where | Change |
 |---|---|---|---|
-| S-1 | 🔴 | Document | Remove `/home/nirvik/...` (`ISSUES.md:3`) and the `file:///` link (`ISSUES.md:132`). `README.md:23` publishes this file, so this is a privacy leak, not a nit. |
+| S-1 | 🔴 | Document | Remove `<absolute home path>` (`ISSUES.md:3`) and the `file:///` link (`ISSUES.md:132`). `README.md:23` publishes this file, so this is a privacy leak, not a nit. |
 | S-2 | 🔴 | Document | Rewrite lines 1–27 and §5: one sentence on what FRIDAY is, plus a link; the three-line decision record; the target and threat model in one line ("single user, trusted home Wi-Fi, hub on the user's laptop"); and remove Track B from line 184. |
 | S-3 | 🔴 | Document | The body lists **open items only**, grouped by component, citing symbols rather than line numbers. It must include:<br>• CR-2: the Android app cannot receive the secret.<br>• B2: cleartext traffic and trusting any mDNS announcement, marked *Accepted for trusted-LAN demo*.<br>• Major 1: `_target_laptops` sends to every laptop (`orchestrator.py:52-56`), marked *Accepted for single-user demo*. Do **not** "fix" this by returning `[]`: Android session IDs never match laptop IDs, so every handoff would break.<br>• The drifted thresholds.<br>• B1 / `CHANGES.md`.<br>• The weak test suites (§3 #2).<br>• Physical-device QA. |
 | S-4 | 🔴 | Code: hub | Close the open-LAN default. The hub binds to `0.0.0.0` and the default secret is public. Two consequences:<br>• `_is_authorized_voice_conn` (`main.py:125-127`) accepts any LAN client signed with that default secret, which opens `/ws/voice` and `/api/transcribe`; these return memories and logs.<br>• With `ENFORCE_HMAC=false`, `/ws/android` (`main.py:998`, `1021-1030`) sends the current laptop page and media to any LAN client.<br>**Fix:** refuse non-loopback authentication while the secret is the default, and default `ENFORCE_HMAC` to on. |

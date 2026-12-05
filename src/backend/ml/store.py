@@ -41,8 +41,9 @@ def valid_sample(s, n_features) -> bool:
 
 
 def upsert_samples(db, device_id, samples) -> list[str]:
-    rows = [(device_id, s["id"], int(s["ts"]), db._encrypt_text(json.dumps(s))) for s in samples]
     with db._lock:
+        # Encrypt under the lock so a concurrent DELETE /api/my-data key rotation cannot interleave.
+        rows = [(device_id, s["id"], int(s["ts"]), db._encrypt_text(json.dumps(s))) for s in samples]
         db._conn.executemany(
             "INSERT OR REPLACE INTO ml_samples (device_id, id, ts, payload) VALUES (?, ?, ?, ?)", rows)
         db._conn.commit()
@@ -79,7 +80,7 @@ def last_training_ts(db, device_id):
 
 
 def latest_weights(db, device_id, spec):
-    """(weights, bias, version): newest hub-trained model, else the phone's reported model, else defaults."""
+    """(weights, bias, version): the phone's newest reported model, else the newest hub-trained one, else defaults."""
     with db._lock:
         rows = db._conn.execute(
             "SELECT version, source, weights_json, bias, created_at FROM ml_models WHERE device_id = ?",
@@ -91,3 +92,10 @@ def latest_weights(db, device_id, spec):
     best = min(rows, key=lambda r: (_SOURCE_RANK[r[1]], -r[4]))
     return json.loads(best[2]), best[3], best[0]
 
+
+def delete_device(db, device_id):
+    """"Reset model" on the phone: forget this device's samples and models."""
+    with db._lock:
+        db._conn.execute("DELETE FROM ml_samples WHERE device_id = ?", (device_id,))
+        db._conn.execute("DELETE FROM ml_models WHERE device_id = ?", (device_id,))
+        db._conn.commit()
