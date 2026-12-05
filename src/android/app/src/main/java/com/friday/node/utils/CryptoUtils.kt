@@ -150,6 +150,8 @@ object CryptoUtils {
             is String -> sb.append(JSONObject.quote(value).replace("\\/", "/"))
             is Double -> sb.append(pythonFloatRepr(value))
             is Float -> sb.append(pythonFloatRepr(value.toDouble()))
+            // Desktop org.json parses decimals as BigDecimal; hub floats must still match Python repr.
+            is java.math.BigDecimal -> sb.append(pythonFloatRepr(value.toDouble()))
             is Boolean, is Number -> sb.append(value.toString())
             else -> sb.append(JSONObject.quote(value.toString()).replace("\\/", "/"))
         }
@@ -178,11 +180,24 @@ object CryptoUtils {
     }
 
     fun signPayload(json: JSONObject, context: Context?): JSONObject {
-        val clean = JSONObject(json.toString()).apply { remove("hmac_signature") }
+        // sig_ts is inside the signed body so the hub can reject replays older than 300 s.
+        val clean = JSONObject(json.toString()).apply {
+            remove("hmac_signature")
+            put("sig_ts", System.currentTimeMillis() / 1000L)
+        }
         val canonical = canonicalJson(clean)
         val sig = hmacSha256Hex(canonical, getHubHmacSecret(context))
         clean.put("hmac_signature", sig)
         return clean
+    }
+
+    /** Verifies a hub→phone message signed over its canonical JSON (hub _sign_outgoing). */
+    fun verifyHubMessage(json: JSONObject, context: Context?): Boolean {
+        val sig = json.optString("hmac_signature", "")
+        if (sig.isEmpty()) return false
+        val body = JSONObject(json.toString()).apply { remove("hmac_signature") }
+        val expected = hmacSha256Hex(canonicalJson(body), getHubHmacSecret(context))
+        return java.security.MessageDigest.isEqual(expected.toByteArray(), sig.toByteArray())
     }
 
     fun signAuthHeaders(context: Context?): Pair<String, String> {

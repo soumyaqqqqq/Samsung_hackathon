@@ -146,9 +146,6 @@ class MainActivity : ComponentActivity() {
     private var stressSpikeTime = mutableStateOf("None")
     private var focusPercentage = mutableStateOf("No data")
     private var confidencePercentage = mutableStateOf("No data")
-    private var scoreSourceLabel = mutableStateOf<String?>(null)
-    @Volatile private var hubScore: Int? = null
-    @Volatile private var hubScoreTs: Long? = null
     private var memoryMatchPercentage = mutableStateOf("No data")
 
     // ── Telemetry ────────────────────────────────────────────────────────────────
@@ -224,15 +221,6 @@ class MainActivity : ComponentActivity() {
                 "com.friday.node.TYPING_CADENCE_DETECTED" -> {
                     averageTypingCadenceMs.value = intent.getLongExtra("average_delay_ms", 0L)
                     recalculateLocalStress()
-                }
-                "com.friday.node.HUB_ASSESSMENT" -> {
-                    val score = intent.getIntExtra("score", -1)
-                    if (score in 0..100) {
-                        hubScore = score
-                        hubScoreTs = intent.getLongExtra("ts", System.currentTimeMillis())
-                        lastStressCalcTimeMs = 0L
-                        recalculateLocalStress()
-                    }
                 }
                 "com.friday.node.WINDOW_CLOSED" -> {
                     // Dashboard scores the current window so far, same meaning as the service's samples.
@@ -409,7 +397,6 @@ class MainActivity : ComponentActivity() {
             addAction("com.friday.node.ACTION_RECEIVED")
             addAction("com.friday.node.LOCATION_CHANGED")
             addAction("com.friday.node.WINDOW_CLOSED")
-            addAction("com.friday.node.HUB_ASSESSMENT")
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(telemetryReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
@@ -638,13 +625,8 @@ class MainActivity : ComponentActivity() {
             val baselineCount = RoomDatabase.getInstance(this@MainActivity)
                 .getPersonalBaseline("metric_app_switches")?.sampleCount ?: 0L
             withContext(Dispatchers.Main) {
-                val (shown, source) = com.friday.node.ml.ScoreSource.choose(
-                    result.stressScore, hubScore, hubScoreTs, now,
-                    stressScore.value.takeIf { scoreSourceLabel.value != null }, scoreSourceLabel.value
-                )
-                stressScore.value = shown
-                scoreSourceLabel.value = source
-                val focusScore = (100 - shown).coerceIn(10, 100)
+                stressScore.value = result.stressScore
+                val focusScore = (100 - result.stressScore).coerceIn(10, 100)
                 focusPercentage.value = "$focusScore%"
                 productivityPercentage.value = "${((focusScore * 0.9f).toInt().coerceIn(10, 100))}%"
                 confidencePercentage.value = if (result.learning) "Learning..." else "${result.confidence}%"
@@ -844,11 +826,9 @@ class MainActivity : ComponentActivity() {
                             showToast(if (isReduceInterruptActive.value) "Interruption blocker active." else "Deactivated.")
                         },
                         onExplainStress = { showExplainStressDialog.value = true },
-                        scoreSource = scoreSourceLabel.value ?: "",
                         onCheckIn = { choice ->
-                            val label = com.friday.node.ml.CheckIn.labelFor(choice, stressScore.value)
                             lifecycleScope.launch(Dispatchers.IO) {
-                                val ok = com.friday.node.ml.ModelStore.get(this@MainActivity).onLabel(label, System.currentTimeMillis())
+                                val ok = com.friday.node.ml.ModelStore.get(this@MainActivity).onLabel(choice, System.currentTimeMillis())
                                 withContext(Dispatchers.Main) {
                                     if (ok) recalculateLocalStress()
                                     showToast(if (ok) "Got it — FRIDAY is learning" else "Thanks — you can check in again in a few minutes")
@@ -929,9 +909,14 @@ class MainActivity : ComponentActivity() {
                         onManageDevices = { showDevicesDialog.value = true },
                         onDownloadModel = { showToast("Rule-based engine is active on-device; legacy Phi-3 download disabled.") },
                         onResetModel = {
-                            com.friday.node.ml.ModelStore.get(this@MainActivity).reset()
-                            recalculateLocalStress()
-                            showToast("Model reset to defaults")
+                            lifecycleScope.launch(Dispatchers.IO) {
+                                com.friday.node.ml.ModelStore.get(this@MainActivity).reset()
+                                WebSocketManager.getInstance().requestMlReset()
+                                withContext(Dispatchers.Main) {
+                                    recalculateLocalStress()
+                                    showToast("Model reset to defaults")
+                                }
+                            }
                         },
                         onDeleteModel = {
                             LocalFallbackEngine.deleteModel(this@MainActivity)

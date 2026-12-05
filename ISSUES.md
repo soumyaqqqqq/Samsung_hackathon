@@ -12,7 +12,7 @@ All core Blockers (B1–B13), Major issues (1–15), CI/signing setup, and hygie
 - **Runtime Correctness & Safety:** Fixed `EmotionAgent` ms-delay `typing_cadence` curve, unified stress thresholds (`65` Focus Shield / `75` Critical Overload / `50` Elevated), eliminated explicit JSON `null` crashes via shared `as_float`/`as_int`, propagated `EmotionAgent` scores mid-chain, removed heavy unused PyTorch/LoRA/ONNX runtime loaders, stopped `FRIDAYForegroundService.onStartCommand` starvation/corruption loops on live notifications, fixed `FRIDAYAccessibilityService` `<5s` & Ghost exit clearing + native YouTube URLs, fixed Chrome Shadow DOM desaturation & MV3 `chrome.alarms` keepalive + multi-tab sync, fixed `OnboardingScreen` dark mode + Back/Retry + `POST_NOTIFICATIONS` + `OnboardingPermissionHandler` intent stacking, and expanded crisis detection patterns + benign exclusions.
 - **Remaining Operational / Release Steps (External to Code):**
   - Provide production `FRIDAY_KEYSTORE_PATH` / credentials in CI/release builds and pin `FRIDAY_EXTENSION_ID` + strong random `FRIDAY_HMAC_SECRET` in deployment `.env`.
-  - Optionally remove the ignored 2.6 GB `src/backend/phi3-mini-onnx/` directory from local disk to reclaim space.
+  - Optionally remove `src/backend/phi3-mini-onnx/`: 2.6 GB of ignored model weights on disk, plus 7 small config/tokenizer files that are tracked in git.
   - Perform physical-device end-to-end QA across Android 13/14+ (Health Connect + Accessibility + Notification Listener + Voice + Chrome Extension) against a live Ollama/whisper.cpp hub.
 
 ---

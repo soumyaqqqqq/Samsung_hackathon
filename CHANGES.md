@@ -1,5 +1,7 @@
 # FRIDAY — Summary of Changes
 
+> **Superseded — not implemented in this repository.** This file describes a planned architecture (on-device Gemma, QR/PIN pairing, `/pair`, `/study`, `MainViewModel`) that was never merged; commit `399d1bd` is not in this history. For the current state see `ISSUES.md` (section 6, Local-first ML) and `project_architecture.md`. The hub **requires** `FRIDAY_HMAC_SECRET` for any phone on Wi-Fi.
+
 As of 2026-11-28 · commit `399d1bd`
 
 FRIDAY is now local-first: the phone makes every decision and writes all generated text with on-device Gemma, while the laptop hub only stores, relays, transcribes and runs the user study. All 6 hub test suites and 27 Android unit tests pass. Nothing has been tested on a physical phone yet.
@@ -106,7 +108,7 @@ Nothing has run on a physical phone yet, so every Android behaviour is verified 
 **Unfinished work**
 - [ ] Safe sensing: skip incognito/private tabs and sensitive sites in the accessibility service (architecture task 7, not started).
 - [ ] Replace the 10 ad-hoc background scopes on Android with owned ones (the rest of task 6).
-- [ ] Delete `src/backend/phi3-mini-onnx/` (1.9 MB, unused; the deletion was blocked by a permission check).
+- [ ] Delete `src/backend/phi3-mini-onnx/` (unused: 7 small config/tokenizer files are tracked in git; the 2.6 GB of model weights on disk are ignored).
 - [ ] Remove the hard-coded "user memories" shown in settings and the counter-based productivity, confidence and memory-match percentages, which are made up.
 - [ ] Update `README.md`: it still describes Gemma 4 on the laptop via Ollama in about 20 places.
 - [ ] Optional: tell users in onboarding that the ngrok fallback sends data through ngrok's servers.
@@ -126,10 +128,10 @@ Nothing has run on a physical phone yet, so every Android behaviour is verified 
 ## How to run and verify
 
 1. Hub: `cd src/backend && pip install -r requirements.txt && uvicorn main:app --host 0.0.0.0 --port 8000`.
-2. Tests: `python -m pytest tests -q` in `src/backend` (6 suites) and `./gradlew :app:testDebugUnitTest` in `src/android` (27 tests). CI runs both on every push.
+2. Tests: `python -m unittest discover -s backend/test` in `src` and `./gradlew :app:testDebugUnitTest` in `src/android` (27 tests). CI runs both on every push.
 3. App: `./gradlew :app:assembleRelease`, then `adb install -r app/build/outputs/apk/release/app-release.apk`.
 4. Model: accept the Gemma licence on Hugging Face (`litert-community/Gemma3-1B-IT`), `adb push` the int4 `.task` file to `/sdcard/Android/data/com.friday.node/files/`, then restart the app.
 5. Pair: open `http://localhost:8000/pair` on the hub machine, then in the app choose **Scan pairing QR** (or type the PIN and hub IP).
 6. Study: run sessions at `http://localhost:8000/study` and export the raw CSV at the end.
 
-The `FRIDAY_HMAC_SECRET` entries in `.env` and `~/.gradle/gradle.properties` are no longer needed for new data. Keep the `.env` one only so older snapshots stay readable.
+`FRIDAY_HMAC_SECRET` **is required**: set it in `src/backend/.env` and enter the same value in the app under Settings › Hub secret. Without it the hub refuses every phone on the LAN.

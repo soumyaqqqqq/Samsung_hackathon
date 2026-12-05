@@ -115,8 +115,8 @@ sequenceDiagram
         WS-->>APP: LAPTOP_STATUS, FRIDAY_CARD …
         APP->>WS: ML_SAMPLES_SYNC (labelled windows, ≤ 200)
         WS-->>APP: ML_SAMPLES_ACK (ids stored)
-        WS-->>APP: STRESS_ASSESSMENT (same model, shown as "Hub" while < 120 s old)
-        WS-->>APP: MODEL_UPDATE (≥ 20 labels, ≥ 5 new)
+        WS-->>APP: STRESS_ASSESSMENT (signed; logged, dashboard keeps the live on-device score)
+        WS-->>APP: MODEL_UPDATE (signed; ≥ 20 labels, ≥ 5 new)
         Note over APP: accept only if not worse on hub holdout + newer labels
     end
 ```
@@ -200,7 +200,7 @@ sequenceDiagram
 ```mermaid
 flowchart LR
     S1["Android StressModel<br/>on-device, always available"] --> BANDS
-    S2["Hub STRESS_ASSESSMENT<br/>same model, shown when fresh"] --> BANDS
+    S2["Hub STRESS_ASSESSMENT<br/>same model, informational"] --> BANDS
     S3["Hub BurnoutAgent<br/>separate burnout scale"] -.-> BUR["burnout ≥ 80"]
     BANDS{"score"} -->|"≥ 75"| CRIT["Critical Overload<br/>Android alert"]
     BANDS -->|"≥ 65"| SHIELD["Focus Shield<br/>extension desaturate · High Load"]

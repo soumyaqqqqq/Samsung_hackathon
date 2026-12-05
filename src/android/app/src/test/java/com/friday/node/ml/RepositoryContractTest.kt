@@ -35,15 +35,15 @@ class RepositoryContractTest {
         val repo = InMemoryMlRepository()
         val now = 10 * day
         repo.insertSample(sample("stale", now - 16 * min))
-        assertNull(repo.labelLatestSample(1, "checkin", now))
+        assertNull(repo.labelLatestSample({ 1 }, "checkin", now))
         repo.insertSample(sample("a", now - 10 * min))
         repo.insertSample(sample("b", now - 2 * min))
-        val got = repo.labelLatestSample(1, "checkin", now)
+        val got = repo.labelLatestSample({ 1 }, "checkin", now)
         assertEquals("b", got?.id)
         assertEquals(1, got?.label)
         assertEquals(now, repo.lastLabelTs())
         // Next label goes to the newest *unlabelled* one.
-        assertEquals("a", repo.labelLatestSample(0, "checkin", now)?.id)
+        assertEquals("a", repo.labelLatestSample({ 0 }, "checkin", now)?.id)
     }
 
     @Test
@@ -66,5 +66,14 @@ class RepositoryContractTest {
         assertEquals(listOf("a", "b"), repo.unuploaded(10).map { it.id })
         repo.markUploaded(listOf("a"))
         assertEquals(listOf("b"), repo.unuploaded(10).map { it.id })
+    }
+
+    @Test
+    fun clearSamplesRemovesAll() {
+        val repo = InMemoryMlRepository()
+        repo.insertSample(sample("a", 1, label = 1))
+        repo.insertSample(sample("b", 2))
+        repo.clearSamples()
+        assertNull(repo.samplesByIds(listOf("a", "b")).firstOrNull())
     }
 }

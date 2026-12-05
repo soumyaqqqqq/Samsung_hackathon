@@ -55,6 +55,7 @@ class WebSocketManager private constructor() {
     var onConnectionStateChanged: ((Boolean) -> Unit)? = null
 
     companion object {
+        private const val PREF_ML_RESET_PENDING = "ml_reset_pending"
         private const val OFFLINE_CARD_COOLDOWN_MS = 10 * 60 * 1000L
 
         @Volatile
@@ -197,7 +198,13 @@ class WebSocketManager private constructor() {
                     if (list.isNotEmpty()) RoomDatabase.getInstance(ctx).mlRepository.markUploaded(list)
                 }
 
+                "ML_RESET_ACK" -> prefs(ctx).edit().putBoolean(PREF_ML_RESET_PENDING, false).apply()
+
                 "MODEL_UPDATE" -> {
+                    if (!CryptoUtils.verifyHubMessage(json, ctx)) {
+                        Log.w(TAG, "Ignoring unsigned or tampered MODEL_UPDATE")
+                        return
+                    }
                     val w = json.getJSONArray("weights")
                     val ids = json.optJSONArray("holdout_ids")
                     val update = com.friday.node.ml.HubModelUpdate(
@@ -216,14 +223,6 @@ class WebSocketManager private constructor() {
                             Log.e(TAG, "Hub model update failed: ${e.message}")
                         }
                     }
-                }
-
-                "STRESS_ASSESSMENT" -> {
-                    ctx.sendBroadcast(Intent("com.friday.node.HUB_ASSESSMENT").apply {
-                        setPackage(ctx.packageName)
-                        putExtra("score", json.optInt("score", -1))
-                        putExtra("ts", System.currentTimeMillis())
-                    })
                 }
 
                 "FRIDAY_CARD" -> {
@@ -368,7 +367,7 @@ class WebSocketManager private constructor() {
             put("timestamp", System.currentTimeMillis())
         }
 
-        if (isConnected && webSocket?.send(feedbackPayload.toString()) == true) {
+        if (isConnected && webSocket?.send(CryptoUtils.signPayload(feedbackPayload, context).toString()) == true) {
             Log.i(TAG, "RLHF feedback sent: action=$actionId, reaction=$reaction")
             return
         }
@@ -464,12 +463,28 @@ class WebSocketManager private constructor() {
         }
     }
 
+    private fun prefs(ctx: Context) = ctx.getSharedPreferences("friday_settings", Context.MODE_PRIVATE)
+
+    private fun deviceId(ctx: Context) =
+        Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ANDROID_ID) ?: "android_node"
+
+    /** "Reset model": the hub must forget this device's samples too; retried on each sync until ACKed. */
+    fun requestMlReset() {
+        val ctx = context ?: return
+        prefs(ctx).edit().putBoolean(PREF_ML_RESET_PENDING, true).apply()
+        syncMlSamples()
+    }
+
     /** Uploads labelled samples the hub has not ACKed yet; unACKed ones are re-sent on the next sync. */
     fun syncMlSamples() {
         val ctx = context ?: return
         if (!isConnected) return
         wsScope.launch {
             try {
+                if (prefs(ctx).getBoolean(PREF_ML_RESET_PENDING, false)) {
+                    val reset = JSONObject().put("type", "ML_RESET").put("device_id", deviceId(ctx))
+                    webSocket?.send(CryptoUtils.signPayload(reset, ctx).toString())
+                }
                 val repo = RoomDatabase.getInstance(ctx).mlRepository
                 val spec = com.friday.node.ml.ModelSpec.default()
                 val (w, b) = com.friday.node.ml.ModelStore.get(ctx).activeWeights()
@@ -483,7 +498,7 @@ class WebSocketManager private constructor() {
                 }
                 val msg = JSONObject().apply {
                     put("type", "ML_SAMPLES_SYNC")
-                    put("device_id", Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ANDROID_ID) ?: "android_node")
+                    put("device_id", deviceId(ctx))
                     put("spec_version", spec.specVersion)
                     put("current_model", JSONObject().apply {
                         put("version", repo.activeModel()?.version ?: "default")

@@ -368,6 +368,62 @@ class HubSyncTests(unittest.TestCase):
                 self._until(ws, "ML_SAMPLES_ACK")
             self.assertEqual(store.latest_weights(main_mod.db, "d1", SPEC)[2], "default")
 
+    def _signed(self, msg, sig_ts=None):
+        import hashlib
+        import hmac as hmac_mod
+        import time as time_mod
+
+        body = {**msg, "sig_ts": int(time_mod.time()) if sig_ts is None else sig_ts}
+        canonical = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        sig = hmac_mod.new(self.settings.HMAC_SECRET.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+        return {**body, "hmac_signature": sig}
+
+    def test_unsigned_frame_after_signed_rejected(self):
+        self.settings.ENFORCE_HMAC = True
+        with self._client() as client:
+            with client.websocket_connect("/ws/android") as ws:
+                ws.send_json(self._signed(self._sync([])))
+                self._until(ws, "ML_SAMPLES_ACK")
+                ws.send_json(self._sync(self._samples(2)))
+                self._until(ws, "HMAC signature required")
+
+    def test_stale_signed_frame_rejected(self):
+        import time as time_mod
+
+        self.settings.ENFORCE_HMAC = True
+        with self._client() as client:
+            with client.websocket_connect("/ws/android") as ws:
+                ws.send_json(self._signed(self._sync([]), sig_ts=int(time_mod.time()) - 1000))
+                self._until(ws, "HMAC signature expired")
+
+    def test_ml_reset_wipes_device(self):
+        import main as main_mod
+        from ml import store
+
+        with self._client() as client:
+            with client.websocket_connect("/ws/android") as ws:
+                ws.send_json(self._sync(self._samples(3)))
+                self._until(ws, "ML_SAMPLES_ACK")
+                ws.send_json({"type": "ML_RESET", "device_id": "d1"})
+                self._until(ws, "ML_RESET_ACK")
+            self.assertEqual(store.labelled_samples(main_mod.db, "d1"), [])
+            self.assertEqual(store.latest_weights(main_mod.db, "d1", SPEC)[2], "default")
+
+    def test_hub_ml_messages_are_signed(self):
+        import hashlib
+        import hmac as hmac_mod
+
+        case = json.loads((Path(__file__).resolve().parents[2] / "shared" / "ml_parity_cases.json").read_text())[0]
+        exp = case["expected"]
+        with self._client() as client:
+            with client.websocket_connect("/ws/android") as ws:
+                ws.send_json(self._context({"stress_score": 1, "ml_features": exp["features"],
+                                            "ml_present": exp["present"], "ml_flow": False, "ml_min_samples": 0}))
+                a, _ = self._until(ws, "STRESS_ASSESSMENT")
+        sig = a.pop("hmac_signature")
+        canonical = json.dumps(a, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        self.assertEqual(sig, hmac_mod.new(self.settings.HMAC_SECRET.encode("utf-8"), canonical, hashlib.sha256).hexdigest())
+
     def test_delete_my_data_wipes_ml(self):
         import main as main_mod
         from ml import store

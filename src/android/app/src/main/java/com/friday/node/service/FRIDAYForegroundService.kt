@@ -433,6 +433,7 @@ class FRIDAYForegroundService : Service() {
         serviceScope.launch {
             try {
                 val contextObject = builder.buildAndReset(recordBaseline = false)
+                recordMlSample(builder.lastResult) // the reset above closes this window
                 wsManager.sendEvent(contextObject.toString())
                 Log.d(TAG, "Immediate context snapshot pushed to hub.")
             } catch (e: Exception) {
