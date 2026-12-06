@@ -1,3 +1,6 @@
+# Assistant rules
+CLAUDE.md
+
 # Virtual environment
 .venv/
 venv/
@@ -27,8 +30,6 @@ pip-delete-this-directory.txt
 *.db-shm
 *.db-wal
 *.db-journal
-*.db-wal
-*.db-shm
 .env
 .env.local
 .env.*.local
@@ -45,6 +46,7 @@ src/backend/data/audio/
 # Large data assets (Android app ONNX model weights)
 *.onnx.data
 src/android/app/src/main/assets/*.onnx.data
+src/android/app/src/main/assets/*.onnx
 
 # Large model files (backend only — Android assets must NOT be ignored)
 src/backend/phi3-mini-onnx/
@@ -72,7 +74,6 @@ src/backend/scripts/
 # macOS
 .DS_Store
 .AppleDouble
-backend/whisper.cpp/build/
 .LSOverride
 
 # Linux
@@ -96,7 +97,6 @@ yarn.lock
 *.swp
 *.swo
 *~
-.DS_Store
 Thumbs.db
 
 # Logs

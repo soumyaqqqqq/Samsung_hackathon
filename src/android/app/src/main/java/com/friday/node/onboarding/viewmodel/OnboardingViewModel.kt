@@ -166,7 +166,7 @@ class OnboardingViewModel(
     fun initializeSensingNode(deviceId: String, onComplete: () -> Unit) {
         if (_uiState.value.isInitializing) return
         
-        _uiState.update { it.copy(isInitializing = true) }
+        _uiState.update { it.copy(isInitializing = true, error = null) }
         
         viewModelScope.launch {
             try {

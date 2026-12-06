@@ -4,7 +4,6 @@ Breaks circular import between main.py and injection/decision.py.
 """
 
 import asyncio
-from typing import Optional
 
 _ollama_lock = asyncio.Lock()
 _voice_active: bool = False

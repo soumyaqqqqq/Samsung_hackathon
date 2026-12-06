@@ -5,7 +5,12 @@
     "description": "Ambient intelligence overlay layer for the FRIDAY ecosystem.",
     "permissions": [
         "activeTab",
+        "alarms",
         "storage"
+    ],
+    "host_permissions": [
+        "http://localhost:8000/*",
+        "http://127.0.0.1:8000/*"
     ],
     "background": {
         "service_worker": "background.js"
@@ -18,9 +23,6 @@
             "js": [
                 "config.js",
                 "content.js"
-            ],
-            "css": [
-                "styles.css"
             ]
         }
     ],

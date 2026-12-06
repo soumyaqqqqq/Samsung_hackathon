@@ -9,6 +9,8 @@ import logging
 from datetime import datetime, timezone
 from typing import Any
 
+from config import as_float, as_int
+
 logger = logging.getLogger("friday.agent.task")
 
 
@@ -28,19 +30,18 @@ class TaskAgent:
         chroma,
     ) -> dict[str, Any]:
         active_task = ctx.get("active_task")
-        sensor      = ctx.get("sensor_data", {})
-        state       = ctx.get("user_state",  {})
+        sensor = ctx.get("sensor_data") or {}
 
         suggestions: list[dict] = []
 
         # ── Deadline-aware suggestion ────────────────────────────────────────
-        if active_task:
-            deadline_suggestion = self._deadline_check(active_task, state)
+        if isinstance(active_task, dict) and active_task:
+            deadline_suggestion = self._deadline_check(active_task)
             if deadline_suggestion:
                 suggestions.append(deadline_suggestion)
 
         # ── Notification batching ────────────────────────────────────────────
-        notif_count = sensor.get("notification_count", 0)
+        notif_count = as_int(sensor.get("notification_count"), 0)
         if notif_count >= 5:
             suggestions.append({
                 "type":            "BATCH_NOTIFICATIONS",
@@ -50,7 +51,7 @@ class TaskAgent:
             })
 
         # ── Focus mode suggestion (high app switching) ───────────────────────
-        app_switches = sensor.get("app_switches", 0)
+        app_switches = as_int(sensor.get("app_switches"), 0)
         if app_switches >= 12:
             suggestions.append({
                 "type":           "SUGGEST_FOCUS",
@@ -60,7 +61,7 @@ class TaskAgent:
             })
 
         # ── Break suggestion (long screen time) ─────────────────────────────
-        screen_min = sensor.get("screen_on_time", 0) / 60
+        screen_min = as_float(sensor.get("screen_on_time"), 0.0) / 60.0
         if screen_min > 90:
             suggestions.append({
                 "type":           "SUGGEST_BREAK",
@@ -69,29 +70,37 @@ class TaskAgent:
                 "intrusiveness":  35.0,
             })
 
-        logger.info(f"TaskAgent → {len(suggestions)} suggestions generated")
+        logger.info("TaskAgent → %d suggestions generated", len(suggestions))
 
         return {
             "suggestions": suggestions,
-            "task_summary": self._task_summary(active_task),
+            "task_summary": self._task_summary(active_task if isinstance(active_task, dict) else None),
         }
 
     # ──────────────────────────────────────────────────────────────────────────
 
-    def _deadline_check(self, task: dict, state: dict) -> dict | None:
+    def _deadline_check(self, task: dict) -> dict | None:
         """Check how close the deadline is and return an urgency prompt."""
-        deadline_str = task.get("deadline")
-        progress     = task.get("progress", 0.0)
-        description  = task.get("description", "your task")
+        deadline_val = task.get("deadline")
+        progress = as_float(task.get("progress"), 0.0)
+        description = task.get("description") or task.get("name") or "your task"
 
-        if not deadline_str:
+        if not deadline_val:
             return None
 
         try:
-            deadline = datetime.fromisoformat(deadline_str.replace("Z", "+00:00"))
-            now      = datetime.now(timezone.utc)
+            now = datetime.now(timezone.utc)
+            if isinstance(deadline_val, (int, float)):
+                epoch_sec = deadline_val / 1000.0 if deadline_val > 1e11 else float(deadline_val)
+                deadline = datetime.fromtimestamp(epoch_sec, tz=timezone.utc)
+            elif isinstance(deadline_val, str):
+                deadline = datetime.fromisoformat(deadline_val.strip().replace("Z", "+00:00"))
+                if deadline.tzinfo is None:
+                    deadline = deadline.replace(tzinfo=timezone.utc)
+            else:
+                return None
             hours_left = (deadline - now).total_seconds() / 3600
-        except ValueError:
+        except (ValueError, TypeError, OverflowError, OSError):
             return None
 
         if hours_left < 0:
@@ -129,7 +138,6 @@ class TaskAgent:
     def _task_summary(self, task: dict | None) -> str:
         if not task:
             return "No active task."
-        return (
-            f"{task.get('description', 'Task')} — "
-            f"{int(task.get('progress', 0) * 100)}% complete"
-        )
+        title = task.get("description") or task.get("name") or "Task"
+        pct = int(as_float(task.get("progress"), 0.0) * 100)
+        return f"{title} — {pct}% complete"

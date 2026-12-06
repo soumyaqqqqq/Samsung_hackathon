@@ -1,0 +1,2194 @@
+[
+ {
+  "input": {
+   "app_switches": 0,
+   "notifications": 0,
+   "typing_cadence_ms": 0,
+   "screen_on_sec": 300,
+   "hour": 2,
+   "focused_app": null,
+   "domain_category": null,
+   "baselines": {}
+  },
+  "expected": {
+   "features": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.16666666666666666,
+    0.0,
+    0.49999999999999994,
+    0.8660254037844387,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "present": [
+    false,
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "p": 0.29194183813118224,
+   "score": 29,
+   "band": "STABLE",
+   "status": "STABLE",
+   "confidence": 0,
+   "learning": true
+  }
+ },
+ {
+  "input": {
+   "app_switches": 0,
+   "notifications": 2,
+   "typing_cadence_ms": 0,
+   "screen_on_sec": 300,
+   "hour": 2,
+   "focused_app": null,
+   "domain_category": null,
+   "baselines": {}
+  },
+  "expected": {
+   "features": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.2,
+    0.0,
+    0.0,
+    0.16666666666666666,
+    0.0,
+    0.49999999999999994,
+    0.8660254037844387,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "present": [
+    false,
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "p": 0.3021143865006788,
+   "score": 30,
+   "band": "STABLE",
+   "status": "STABLE",
+   "confidence": 0,
+   "learning": true
+  }
+ },
+ {
+  "input": {
+   "app_switches": 0,
+   "notifications": 5,
+   "typing_cadence_ms": 0,
+   "screen_on_sec": 300,
+   "hour": 2,
+   "focused_app": null,
+   "domain_category": null,
+   "baselines": {}
+  },
+  "expected": {
+   "features": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.5,
+    0.0,
+    0.0,
+    0.16666666666666666,
+    0.0,
+    0.49999999999999994,
+    0.8660254037844387,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "present": [
+    false,
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "p": 0.32557553551650986,
+   "score": 33,
+   "band": "STABLE",
+   "status": "STABLE",
+   "confidence": 0,
+   "learning": true
+  }
+ },
+ {
+  "input": {
+   "app_switches": 0,
+   "notifications": 8,
+   "typing_cadence_ms": 0,
+   "screen_on_sec": 300,
+   "hour": 2,
+   "focused_app": null,
+   "domain_category": null,
+   "baselines": {}
+  },
+  "expected": {
+   "features": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.8,
+    0.0,
+    0.0,
+    0.16666666666666666,
+    0.0,
+    0.49999999999999994,
+    0.8660254037844387,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "present": [
+    false,
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "p": 0.38979235726309697,
+   "score": 39,
+   "band": "STABLE",
+   "status": "STABLE",
+   "confidence": 0,
+   "learning": true
+  }
+ },
+ {
+  "input": {
+   "app_switches": 0,
+   "notifications": 15,
+   "typing_cadence_ms": 0,
+   "screen_on_sec": 300,
+   "hour": 2,
+   "focused_app": null,
+   "domain_category": null,
+   "baselines": {}
+  },
+  "expected": {
+   "features": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    1.0,
+    0.0,
+    0.0,
+    0.16666666666666666,
+    0.0,
+    0.49999999999999994,
+    0.8660254037844387,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "present": [
+    false,
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "p": 0.500993088009217,
+   "score": 50,
+   "band": "ELEVATED",
+   "status": "ELEVATED_STRESS",
+   "confidence": 0,
+   "learning": true
+  }
+ },
+ {
+  "input": {
+   "app_switches": 3,
+   "notifications": 0,
+   "typing_cadence_ms": 0,
+   "screen_on_sec": 300,
+   "hour": 2,
+   "focused_app": null,
+   "domain_category": null,
+   "baselines": {}
+  },
+  "expected": {
+   "features": [
+    0.0,
+    0.0,
+    0.0,
+    0.2,
+    0.0,
+    0.0,
+    0.0,
+    0.16666666666666666,
+    0.0,
+    0.49999999999999994,
+    0.8660254037844387,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "present": [
+    false,
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "p": 0.28919325518911754,
+   "score": 29,
+   "band": "STABLE",
+   "status": "STABLE",
+   "confidence": 0,
+   "learning": true
+  }
+ },
+ {
+  "input": {
+   "app_switches": 3,
+   "notifications": 2,
+   "typing_cadence_ms": 0,
+   "screen_on_sec": 300,
+   "hour": 2,
+   "focused_app": null,
+   "domain_category": null,
+   "baselines": {}
+  },
+  "expected": {
+   "features": [
+    0.0,
+    0.0,
+    0.0,
+    0.2,
+    0.2,
+    0.0,
+    0.0,
+    0.16666666666666666,
+    0.0,
+    0.49999999999999994,
+    0.8660254037844387,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "present": [
+    false,
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "p": 0.2949626897758599,
+   "score": 29,
+   "band": "STABLE",
+   "status": "STABLE",
+   "confidence": 0,
+   "learning": true
+  }
+ },
+ {
+  "input": {
+   "app_switches": 3,
+   "notifications": 5,
+   "typing_cadence_ms": 0,
+   "screen_on_sec": 300,
+   "hour": 2,
+   "focused_app": null,
+   "domain_category": null,
+   "baselines": {}
+  },
+  "expected": {
+   "features": [
+    0.0,
+    0.0,
+    0.0,
+    0.2,
+    0.5,
+    0.0,
+    0.0,
+    0.16666666666666666,
+    0.0,
+    0.49999999999999994,
+    0.8660254037844387,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "present": [
+    false,
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "p": 0.3139466959845767,
+   "score": 31,
+   "band": "STABLE",
+   "status": "STABLE",
+   "confidence": 0,
+   "learning": true
+  }
+ },
+ {
+  "input": {
+   "app_switches": 3,
+   "notifications": 8,
+   "typing_cadence_ms": 0,
+   "screen_on_sec": 300,
+   "hour": 2,
+   "focused_app": null,
+   "domain_category": null,
+   "baselines": {}
+  },
+  "expected": {
+   "features": [
+    0.0,
+    0.0,
+    0.0,
+    0.2,
+    0.8,
+    0.0,
+    0.0,
+    0.16666666666666666,
+    0.0,
+    0.49999999999999994,
+    0.8660254037844387,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "present": [
+    false,
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "p": 0.37579297524671706,
+   "score": 38,
+   "band": "STABLE",
+   "status": "STABLE",
+   "confidence": 0,
+   "learning": true
+  }
+ },
+ {
+  "input": {
+   "app_switches": 3,
+   "notifications": 15,
+   "typing_cadence_ms": 0,
+   "screen_on_sec": 300,
+   "hour": 2,
+   "focused_app": null,
+   "domain_category": null,
+   "baselines": {}
+  },
+  "expected": {
+   "features": [
+    0.0,
+    0.0,
+    0.0,
+    0.2,
+    1.0,
+    0.0,
+    0.0,
+    0.16666666666666666,
+    0.0,
+    0.49999999999999994,
+    0.8660254037844387,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "present": [
+    false,
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "p": 0.487395759615058,
+   "score": 49,
+   "band": "STABLE",
+   "status": "STABLE",
+   "confidence": 0,
+   "learning": true
+  }
+ },
+ {
+  "input": {
+   "app_switches": 6,
+   "notifications": 0,
+   "typing_cadence_ms": 0,
+   "screen_on_sec": 300,
+   "hour": 2,
+   "focused_app": null,
+   "domain_category": null,
+   "baselines": {}
+  },
+  "expected": {
+   "features": [
+    0.0,
+    0.0,
+    0.0,
+    0.4,
+    0.0,
+    0.0,
+    0.0,
+    0.16666666666666666,
+    0.0,
+    0.49999999999999994,
+    0.8660254037844387,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "present": [
+    false,
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "p": 0.30283525391950594,
+   "score": 30,
+   "band": "STABLE",
+   "status": "STABLE",
+   "confidence": 0,
+   "learning": true
+  }
+ },
+ {
+  "input": {
+   "app_switches": 6,
+   "notifications": 2,
+   "typing_cadence_ms": 0,
+   "screen_on_sec": 300,
+   "hour": 2,
+   "focused_app": null,
+   "domain_category": null,
+   "baselines": {}
+  },
+  "expected": {
+   "features": [
+    0.0,
+    0.0,
+    0.0,
+    0.4,
+    0.2,
+    0.0,
+    0.0,
+    0.16666666666666666,
+    0.0,
+    0.49999999999999994,
+    0.8660254037844387,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "present": [
+    false,
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "p": 0.30447070830130707,
+   "score": 30,
+   "band": "STABLE",
+   "status": "STABLE",
+   "confidence": 0,
+   "learning": true
+  }
+ },
+ {
+  "input": {
+   "app_switches": 6,
+   "notifications": 5,
+   "typing_cadence_ms": 0,
+   "screen_on_sec": 300,
+   "hour": 2,
+   "focused_app": null,
+   "domain_category": null,
+   "baselines": {}
+  },
+  "expected": {
+   "features": [
+    0.0,
+    0.0,
+    0.0,
+    0.4,
+    0.5,
+    0.0,
+    0.0,
+    0.16666666666666666,
+    0.0,
+    0.49999999999999994,
+    0.8660254037844387,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "present": [
+    false,
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "p": 0.31985073077439413,
+   "score": 32,
+   "band": "STABLE",
+   "status": "STABLE",
+   "confidence": 0,
+   "learning": true
+  }
+ },
+ {
+  "input": {
+   "app_switches": 6,
+   "notifications": 8,
+   "typing_cadence_ms": 0,
+   "screen_on_sec": 300,
+   "hour": 2,
+   "focused_app": null,
+   "domain_category": null,
+   "baselines": {}
+  },
+  "expected": {
+   "features": [
+    0.0,
+    0.0,
+    0.0,
+    0.4,
+    0.8,
+    0.0,
+    0.0,
+    0.16666666666666666,
+    0.0,
+    0.49999999999999994,
+    0.8660254037844387,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "present": [
+    false,
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "p": 0.3831158010357342,
+   "score": 38,
+   "band": "STABLE",
+   "status": "STABLE",
+   "confidence": 0,
+   "learning": true
+  }
+ },
+ {
+  "input": {
+   "app_switches": 6,
+   "notifications": 15,
+   "typing_cadence_ms": 0,
+   "screen_on_sec": 300,
+   "hour": 2,
+   "focused_app": null,
+   "domain_category": null,
+   "baselines": {}
+  },
+  "expected": {
+   "features": [
+    0.0,
+    0.0,
+    0.0,
+    0.4,
+    1.0,
+    0.0,
+    0.0,
+    0.16666666666666666,
+    0.0,
+    0.49999999999999994,
+    0.8660254037844387,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "present": [
+    false,
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "p": 0.5004810513392064,
+   "score": 50,
+   "band": "ELEVATED",
+   "status": "ELEVATED_STRESS",
+   "confidence": 0,
+   "learning": true
+  }
+ },
+ {
+  "input": {
+   "app_switches": 10,
+   "notifications": 0,
+   "typing_cadence_ms": 0,
+   "screen_on_sec": 300,
+   "hour": 2,
+   "focused_app": null,
+   "domain_category": null,
+   "baselines": {}
+  },
+  "expected": {
+   "features": [
+    0.0,
+    0.0,
+    0.0,
+    0.6666666666666666,
+    0.0,
+    0.0,
+    0.0,
+    0.16666666666666666,
+    0.0,
+    0.49999999999999994,
+    0.8660254037844387,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "present": [
+    false,
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "p": 0.4006361787930412,
+   "score": 40,
+   "band": "STABLE",
+   "status": "STABLE",
+   "confidence": 0,
+   "learning": true
+  }
+ },
+ {
+  "input": {
+   "app_switches": 10,
+   "notifications": 2,
+   "typing_cadence_ms": 0,
+   "screen_on_sec": 300,
+   "hour": 2,
+   "focused_app": null,
+   "domain_category": null,
+   "baselines": {}
+  },
+  "expected": {
+   "features": [
+    0.0,
+    0.0,
+    0.0,
+    0.6666666666666666,
+    0.2,
+    0.0,
+    0.0,
+    0.16666666666666666,
+    0.0,
+    0.49999999999999994,
+    0.8660254037844387,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "present": [
+    false,
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "p": 0.39827131635615437,
+   "score": 40,
+   "band": "STABLE",
+   "status": "STABLE",
+   "confidence": 0,
+   "learning": true
+  }
+ },
+ {
+  "input": {
+   "app_switches": 10,
+   "notifications": 5,
+   "typing_cadence_ms": 0,
+   "screen_on_sec": 300,
+   "hour": 2,
+   "focused_app": null,
+   "domain_category": null,
+   "baselines": {}
+  },
+  "expected": {
+   "features": [
+    0.0,
+    0.0,
+    0.0,
+    0.6666666666666666,
+    0.5,
+    0.0,
+    0.0,
+    0.16666666666666666,
+    0.0,
+    0.49999999999999994,
+    0.8660254037844387,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "present": [
+    false,
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "p": 0.40907049116172545,
+   "score": 41,
+   "band": "STABLE",
+   "status": "STABLE",
+   "confidence": 0,
+   "learning": true
+  }
+ },
+ {
+  "input": {
+   "app_switches": 10,
+   "notifications": 8,
+   "typing_cadence_ms": 0,
+   "screen_on_sec": 300,
+   "hour": 2,
+   "focused_app": null,
+   "domain_category": null,
+   "baselines": {}
+  },
+  "expected": {
+   "features": [
+    0.0,
+    0.0,
+    0.0,
+    0.6666666666666666,
+    0.8,
+    0.0,
+    0.0,
+    0.16666666666666666,
+    0.0,
+    0.49999999999999994,
+    0.8660254037844387,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "present": [
+    false,
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "p": 0.4778289403394932,
+   "score": 48,
+   "band": "STABLE",
+   "status": "STABLE",
+   "confidence": 0,
+   "learning": true
+  }
+ },
+ {
+  "input": {
+   "app_switches": 10,
+   "notifications": 15,
+   "typing_cadence_ms": 0,
+   "screen_on_sec": 300,
+   "hour": 2,
+   "focused_app": null,
+   "domain_category": null,
+   "baselines": {}
+  },
+  "expected": {
+   "features": [
+    0.0,
+    0.0,
+    0.0,
+    0.6666666666666666,
+    1.0,
+    0.0,
+    0.0,
+    0.16666666666666666,
+    0.0,
+    0.49999999999999994,
+    0.8660254037844387,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "present": [
+    false,
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "p": 0.6040074915418435,
+   "score": 60,
+   "band": "ELEVATED",
+   "status": "ELEVATED_STRESS",
+   "confidence": 0,
+   "learning": true
+  }
+ },
+ {
+  "input": {
+   "app_switches": 15,
+   "notifications": 0,
+   "typing_cadence_ms": 0,
+   "screen_on_sec": 300,
+   "hour": 2,
+   "focused_app": null,
+   "domain_category": null,
+   "baselines": {}
+  },
+  "expected": {
+   "features": [
+    0.0,
+    0.0,
+    0.0,
+    1.0,
+    0.0,
+    0.0,
+    0.0,
+    0.16666666666666666,
+    0.0,
+    0.49999999999999994,
+    0.8660254037844387,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "present": [
+    false,
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "p": 0.5316559288377557,
+   "score": 53,
+   "band": "ELEVATED",
+   "status": "ELEVATED_STRESS",
+   "confidence": 0,
+   "learning": true
+  }
+ },
+ {
+  "input": {
+   "app_switches": 15,
+   "notifications": 2,
+   "typing_cadence_ms": 0,
+   "screen_on_sec": 300,
+   "hour": 2,
+   "focused_app": null,
+   "domain_category": null,
+   "baselines": {}
+  },
+  "expected": {
+   "features": [
+    0.0,
+    0.0,
+    0.0,
+    1.0,
+    0.2,
+    0.0,
+    0.0,
+    0.16666666666666666,
+    0.0,
+    0.49999999999999994,
+    0.8660254037844387,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "present": [
+    false,
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "p": 0.5370344235747211,
+   "score": 54,
+   "band": "ELEVATED",
+   "status": "ELEVATED_STRESS",
+   "confidence": 0,
+   "learning": true
+  }
+ },
+ {
+  "input": {
+   "app_switches": 15,
+   "notifications": 5,
+   "typing_cadence_ms": 0,
+   "screen_on_sec": 300,
+   "hour": 2,
+   "focused_app": null,
+   "domain_category": null,
+   "baselines": {}
+  },
+  "expected": {
+   "features": [
+    0.0,
+    0.0,
+    0.0,
+    1.0,
+    0.5,
+    0.0,
+    0.0,
+    0.16666666666666666,
+    0.0,
+    0.49999999999999994,
+    0.8660254037844387,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "present": [
+    false,
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "p": 0.5496604173264269,
+   "score": 55,
+   "band": "ELEVATED",
+   "status": "ELEVATED_STRESS",
+   "confidence": 0,
+   "learning": true
+  }
+ },
+ {
+  "input": {
+   "app_switches": 15,
+   "notifications": 8,
+   "typing_cadence_ms": 0,
+   "screen_on_sec": 300,
+   "hour": 2,
+   "focused_app": null,
+   "domain_category": null,
+   "baselines": {}
+  },
+  "expected": {
+   "features": [
+    0.0,
+    0.0,
+    0.0,
+    1.0,
+    0.8,
+    0.0,
+    0.0,
+    0.16666666666666666,
+    0.0,
+    0.49999999999999994,
+    0.8660254037844387,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "present": [
+    false,
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "p": 0.6177387851349162,
+   "score": 62,
+   "band": "ELEVATED",
+   "status": "ELEVATED_STRESS",
+   "confidence": 0,
+   "learning": true
+  }
+ },
+ {
+  "input": {
+   "app_switches": 15,
+   "notifications": 15,
+   "typing_cadence_ms": 0,
+   "screen_on_sec": 300,
+   "hour": 2,
+   "focused_app": null,
+   "domain_category": null,
+   "baselines": {}
+  },
+  "expected": {
+   "features": [
+    0.0,
+    0.0,
+    0.0,
+    1.0,
+    1.0,
+    0.0,
+    0.0,
+    0.16666666666666666,
+    0.0,
+    0.49999999999999994,
+    0.8660254037844387,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "present": [
+    false,
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "p": 0.7335005588129213,
+   "score": 73,
+   "band": "FOCUS_SHIELD",
+   "status": "ELEVATED_STRESS",
+   "confidence": 0,
+   "learning": true
+  }
+ },
+ {
+  "input": {
+   "app_switches": 25,
+   "notifications": 0,
+   "typing_cadence_ms": 0,
+   "screen_on_sec": 300,
+   "hour": 2,
+   "focused_app": null,
+   "domain_category": null,
+   "baselines": {}
+  },
+  "expected": {
+   "features": [
+    0.0,
+    0.0,
+    0.0,
+    1.0,
+    0.0,
+    0.0,
+    0.0,
+    0.16666666666666666,
+    0.0,
+    0.49999999999999994,
+    0.8660254037844387,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "present": [
+    false,
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "p": 0.5316559288377557,
+   "score": 53,
+   "band": "ELEVATED",
+   "status": "ELEVATED_STRESS",
+   "confidence": 0,
+   "learning": true
+  }
+ },
+ {
+  "input": {
+   "app_switches": 25,
+   "notifications": 2,
+   "typing_cadence_ms": 0,
+   "screen_on_sec": 300,
+   "hour": 2,
+   "focused_app": null,
+   "domain_category": null,
+   "baselines": {}
+  },
+  "expected": {
+   "features": [
+    0.0,
+    0.0,
+    0.0,
+    1.0,
+    0.2,
+    0.0,
+    0.0,
+    0.16666666666666666,
+    0.0,
+    0.49999999999999994,
+    0.8660254037844387,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "present": [
+    false,
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "p": 0.5370344235747211,
+   "score": 54,
+   "band": "ELEVATED",
+   "status": "ELEVATED_STRESS",
+   "confidence": 0,
+   "learning": true
+  }
+ },
+ {
+  "input": {
+   "app_switches": 25,
+   "notifications": 5,
+   "typing_cadence_ms": 0,
+   "screen_on_sec": 300,
+   "hour": 2,
+   "focused_app": null,
+   "domain_category": null,
+   "baselines": {}
+  },
+  "expected": {
+   "features": [
+    0.0,
+    0.0,
+    0.0,
+    1.0,
+    0.5,
+    0.0,
+    0.0,
+    0.16666666666666666,
+    0.0,
+    0.49999999999999994,
+    0.8660254037844387,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "present": [
+    false,
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "p": 0.5496604173264269,
+   "score": 55,
+   "band": "ELEVATED",
+   "status": "ELEVATED_STRESS",
+   "confidence": 0,
+   "learning": true
+  }
+ },
+ {
+  "input": {
+   "app_switches": 25,
+   "notifications": 8,
+   "typing_cadence_ms": 0,
+   "screen_on_sec": 300,
+   "hour": 2,
+   "focused_app": null,
+   "domain_category": null,
+   "baselines": {}
+  },
+  "expected": {
+   "features": [
+    0.0,
+    0.0,
+    0.0,
+    1.0,
+    0.8,
+    0.0,
+    0.0,
+    0.16666666666666666,
+    0.0,
+    0.49999999999999994,
+    0.8660254037844387,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "present": [
+    false,
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "p": 0.6177387851349162,
+   "score": 62,
+   "band": "ELEVATED",
+   "status": "ELEVATED_STRESS",
+   "confidence": 0,
+   "learning": true
+  }
+ },
+ {
+  "input": {
+   "app_switches": 25,
+   "notifications": 15,
+   "typing_cadence_ms": 0,
+   "screen_on_sec": 300,
+   "hour": 2,
+   "focused_app": null,
+   "domain_category": null,
+   "baselines": {}
+  },
+  "expected": {
+   "features": [
+    0.0,
+    0.0,
+    0.0,
+    1.0,
+    1.0,
+    0.0,
+    0.0,
+    0.16666666666666666,
+    0.0,
+    0.49999999999999994,
+    0.8660254037844387,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "present": [
+    false,
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "p": 0.7335005588129213,
+   "score": 73,
+   "band": "FOCUS_SHIELD",
+   "status": "ELEVATED_STRESS",
+   "confidence": 0,
+   "learning": true
+  }
+ },
+ {
+  "input": {
+   "app_switches": 15,
+   "notifications": 5,
+   "typing_cadence_ms": 700,
+   "screen_on_sec": 300,
+   "hour": 14,
+   "focused_app": null,
+   "domain_category": null,
+   "baselines": {}
+  },
+  "expected": {
+   "features": [
+    0.0,
+    0.0,
+    0.0,
+    1.0,
+    0.5,
+    0.0,
+    1.0,
+    0.16666666666666666,
+    0.0,
+    -0.4999999999999997,
+    -0.8660254037844388,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "present": [
+    false,
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "p": 0.6134217209928059,
+   "score": 61,
+   "band": "ELEVATED",
+   "status": "ELEVATED_STRESS",
+   "confidence": 0,
+   "learning": true
+  }
+ },
+ {
+  "input": {
+   "app_switches": 10,
+   "notifications": 1,
+   "typing_cadence_ms": 220,
+   "screen_on_sec": 0,
+   "hour": 14,
+   "focused_app": "com.github.android",
+   "domain_category": "DEVELOPMENT",
+   "baselines": {}
+  },
+  "expected": {
+   "features": [
+    0.0,
+    0.0,
+    0.0,
+    0.6666666666666666,
+    0.1,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    -0.4999999999999997,
+    -0.8660254037844388,
+    1.0,
+    0.0,
+    0.0
+   ],
+   "present": [
+    false,
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "p": 0.39824987226752934,
+   "score": 18,
+   "band": "STABLE",
+   "status": "FLOW_STATE",
+   "confidence": 0,
+   "learning": true
+  }
+ },
+ {
+  "input": {
+   "app_switches": 4,
+   "notifications": 2,
+   "typing_cadence_ms": 0,
+   "screen_on_sec": 600,
+   "hour": 9,
+   "focused_app": null,
+   "domain_category": null,
+   "baselines": {
+    "metric_app_switches": [
+     6.0,
+     3.0,
+     30
+    ],
+    "metric_notifications": [
+     3.0,
+     2.0,
+     30
+    ],
+    "metric_typing_cadence": [
+     250.0,
+     80.0,
+     30
+    ]
+   }
+  },
+  "expected": {
+   "features": [
+    -0.6666666666666666,
+    -0.5,
+    0.0,
+    0.26666666666666666,
+    0.2,
+    0.0,
+    0.0,
+    0.3333333333333333,
+    0.0,
+    0.7071067811865476,
+    -0.7071067811865475,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "present": [
+    true,
+    true,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "p": 0.30985365213858745,
+   "score": 31,
+   "band": "STABLE",
+   "status": "STABLE",
+   "confidence": 64,
+   "learning": false
+  }
+ },
+ {
+  "input": {
+   "app_switches": 0,
+   "notifications": 0,
+   "typing_cadence_ms": 0,
+   "screen_on_sec": -5,
+   "hour": 0,
+   "focused_app": null,
+   "domain_category": null,
+   "baselines": {}
+  },
+  "expected": {
+   "features": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    1.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "present": [
+    false,
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "p": 0.2918471441487735,
+   "score": 29,
+   "band": "STABLE",
+   "status": "STABLE",
+   "confidence": 0,
+   "learning": true
+  }
+ },
+ {
+  "input": {
+   "app_switches": 8,
+   "notifications": 3,
+   "typing_cadence_ms": 300,
+   "screen_on_sec": 1200,
+   "hour": 22,
+   "focused_app": null,
+   "domain_category": null,
+   "baselines": {
+    "metric_app_switches": [
+     6.0,
+     0.0,
+     30
+    ],
+    "metric_notifications": [
+     3.0,
+     0.0,
+     30
+    ],
+    "metric_typing_cadence": [
+     250.0,
+     0.0,
+     30
+    ]
+   }
+  },
+  "expected": {
+   "features": [
+    0.0,
+    0.0,
+    0.0,
+    0.5333333333333333,
+    0.3,
+    0.0,
+    0.0,
+    0.6666666666666666,
+    0.0,
+    -0.5000000000000004,
+    0.8660254037844384,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "present": [
+    false,
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "p": 0.33738036128178556,
+   "score": 34,
+   "band": "STABLE",
+   "status": "STABLE",
+   "confidence": 52,
+   "learning": false
+  }
+ },
+ {
+  "input": {
+   "app_switches": 8,
+   "notifications": 3,
+   "typing_cadence_ms": 300,
+   "screen_on_sec": 1200,
+   "hour": 22,
+   "focused_app": null,
+   "domain_category": null,
+   "baselines": {
+    "metric_app_switches": [
+     6.0,
+     3.0,
+     4
+    ],
+    "metric_notifications": [
+     3.0,
+     2.0,
+     4
+    ],
+    "metric_typing_cadence": [
+     250.0,
+     80.0,
+     4
+    ]
+   }
+  },
+  "expected": {
+   "features": [
+    0.0,
+    0.0,
+    0.0,
+    0.5333333333333333,
+    0.3,
+    0.0,
+    0.0,
+    0.6666666666666666,
+    0.0,
+    -0.5000000000000004,
+    0.8660254037844384,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "present": [
+    false,
+    false,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "p": 0.33738036128178556,
+   "score": 34,
+   "band": "STABLE",
+   "status": "STABLE",
+   "confidence": 7,
+   "learning": true
+  }
+ },
+ {
+  "input": {
+   "app_switches": 8,
+   "notifications": 3,
+   "typing_cadence_ms": 300,
+   "screen_on_sec": 1200,
+   "hour": 22,
+   "focused_app": null,
+   "domain_category": null,
+   "baselines": {
+    "metric_app_switches": [
+     6.0,
+     3.0,
+     5
+    ],
+    "metric_notifications": [
+     3.0,
+     2.0,
+     5
+    ],
+    "metric_typing_cadence": [
+     250.0,
+     80.0,
+     5
+    ]
+   }
+  },
+  "expected": {
+   "features": [
+    0.6666666666666666,
+    0.0,
+    0.625,
+    0.5333333333333333,
+    0.3,
+    0.0,
+    0.0,
+    0.6666666666666666,
+    0.0,
+    -0.5000000000000004,
+    0.8660254037844384,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "present": [
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "p": 0.2510671681757748,
+   "score": 25,
+   "band": "STABLE",
+   "status": "STABLE",
+   "confidence": 12,
+   "learning": false
+  }
+ },
+ {
+  "input": {
+   "app_switches": 20,
+   "notifications": 9,
+   "typing_cadence_ms": 150,
+   "screen_on_sec": 9000,
+   "hour": 3,
+   "focused_app": "com.whatsapp",
+   "domain_category": "COMMUNICATION",
+   "baselines": {
+    "metric_app_switches": [
+     6.0,
+     3.0,
+     30
+    ],
+    "metric_notifications": [
+     3.0,
+     2.0,
+     30
+    ],
+    "metric_typing_cadence": [
+     250.0,
+     80.0,
+     30
+    ]
+   }
+  },
+  "expected": {
+   "features": [
+    4.0,
+    3.0,
+    -1.25,
+    1.0,
+    0.9,
+    1.0,
+    0.0,
+    1.0,
+    1.0,
+    0.7071067811865475,
+    0.7071067811865476,
+    0.0,
+    1.0,
+    0.0
+   ],
+   "present": [
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "p": 0.9801756863782526,
+   "score": 98,
+   "band": "CRITICAL",
+   "status": "CRITICAL_OVERLOAD",
+   "confidence": 98,
+   "learning": false
+  }
+ },
+ {
+  "input": {
+   "app_switches": 2,
+   "notifications": 0,
+   "typing_cadence_ms": 400,
+   "screen_on_sec": 2000,
+   "hour": 18,
+   "focused_app": "com.google.android.youtube",
+   "domain_category": "MEDIA_STREAMING",
+   "baselines": {
+    "metric_app_switches": [
+     6.0,
+     3.0,
+     30
+    ],
+    "metric_notifications": [
+     3.0,
+     2.0,
+     30
+    ],
+    "metric_typing_cadence": [
+     250.0,
+     80.0,
+     30
+    ]
+   }
+  },
+  "expected": {
+   "features": [
+    -1.3333333333333333,
+    -1.5,
+    1.875,
+    0.13333333333333333,
+    0.0,
+    0.0,
+    0.0,
+    1.0,
+    0.0,
+    -1.0,
+    -1.8369701987210297e-16,
+    0.0,
+    0.0,
+    1.0
+   ],
+   "present": [
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "p": 0.30262762685451633,
+   "score": 30,
+   "band": "STABLE",
+   "status": "STABLE",
+   "confidence": 70,
+   "learning": false
+  }
+ },
+ {
+  "input": {
+   "app_switches": 12,
+   "notifications": 6,
+   "typing_cadence_ms": 90,
+   "screen_on_sec": 5400,
+   "hour": 11,
+   "focused_app": "notion.so",
+   "domain_category": null,
+   "baselines": {
+    "metric_app_switches": [
+     6.0,
+     3.0,
+     30
+    ],
+    "metric_notifications": [
+     3.0,
+     2.0,
+     30
+    ],
+    "metric_typing_cadence": [
+     250.0,
+     80.0,
+     30
+    ]
+   }
+  },
+  "expected": {
+   "features": [
+    2.0,
+    1.5,
+    -2.0,
+    0.8,
+    0.6,
+    1.0,
+    0.0,
+    1.0,
+    0.0,
+    0.258819045102521,
+    -0.9659258262890682,
+    1.0,
+    0.0,
+    0.0
+   ],
+   "present": [
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "p": 0.6136503256734925,
+   "score": 61,
+   "band": "ELEVATED",
+   "status": "ELEVATED_STRESS",
+   "confidence": 61,
+   "learning": false
+  }
+ }
+]
