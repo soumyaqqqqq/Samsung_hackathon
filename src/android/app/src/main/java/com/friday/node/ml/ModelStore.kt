@@ -20,6 +20,18 @@ class ModelStore(private val repo: MlRepository, private val spec: ModelSpec) {
 
     @Volatile private var cached: Pair<DoubleArray, Double>? = null
 
+    @Synchronized
+    fun activeSnapshot(): Triple<String, DoubleArray, Double> {
+        val model = repo.activeModel()?.takeIf { it.specVersion == spec.specVersion && it.weights.size == spec.adapterSize }
+        return if (model != null) {
+            cached = model.weights to model.bias
+            Triple(model.version, model.weights, model.bias)
+        } else {
+            cached = spec.defaultWeights to spec.defaultBias
+            Triple("default", spec.defaultWeights, spec.defaultBias)
+        }
+    }
+
     fun activeWeights(): Pair<DoubleArray, Double> = cached ?: synchronized(this) {
         cached ?: (repo.activeModel()?.takeIf { it.specVersion == spec.specVersion && it.weights.size == spec.adapterSize }
             ?.let { it.weights to it.bias } ?: (spec.defaultWeights to spec.defaultBias)).also { cached = it }

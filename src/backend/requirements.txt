@@ -6,5 +6,5 @@ chromadb==0.5.0
 python-dotenv==1.0.1
 pydantic==2.7.1
 numpy==1.26.4
-zeroconf
+zeroconf==0.149.16
 cryptography==42.0.5

@@ -119,6 +119,9 @@ class FRIDAYNotificationListener : NotificationListenerService() {
 
         // Sprint 1 Privacy Sanitizer: Check sensitive blacklist policy
         val isSensitivePackage = sensitivePackagePrefixes.any { packageName.startsWith(it, ignoreCase = true) }
+        val isGhostMode = com.friday.node.utils.BatteryOptimizer.evaluateSystemState(this) ==
+            com.friday.node.utils.BatteryOptimizer.RuntimeMode.GHOST
+        val isSuppressed = isSensitivePackage || isGhostMode
 
         val finalTitle: String
         val finalText: String
@@ -128,16 +131,12 @@ class FRIDAYNotificationListener : NotificationListenerService() {
             finalTitle = "[Private Notification]"
             finalText = "Content suppressed by FRIDAY Privacy Guard"
             Log.d(TAG, "Privacy Sanitizer suppressed sensitive notification from package: $packageName")
+        } else if (isGhostMode) {
+            finalTitle = "Hidden for Resource Optimization"
+            finalText = "Content suppressed under Ghost Mode"
         } else {
-            // Respect battery saver Ghost mode
-            val currentMode = com.friday.node.utils.BatteryOptimizer.evaluateSystemState(this)
-            if (currentMode == com.friday.node.utils.BatteryOptimizer.RuntimeMode.GHOST) {
-                finalTitle = "Hidden for Resource Optimization"
-                finalText = "Content suppressed under Ghost Mode"
-            } else {
-                finalTitle = sanitizeInput(rawTitle)
-                finalText = sanitizeInput(rawText)
-            }
+            finalTitle = sanitizeInput(rawTitle)
+            finalText = sanitizeInput(rawText)
         }
 
         val eventMap = mapOf(
@@ -158,6 +157,7 @@ class FRIDAYNotificationListener : NotificationListenerService() {
             putExtra("category", category)
             putExtra("title", finalTitle)
             putExtra("content", finalText)
+            putExtra("is_suppressed", isSuppressed)
             putExtra("timestamp", System.currentTimeMillis())
         }
         sendBroadcast(localIntent)

@@ -10,7 +10,7 @@ Commits, oldest first:
 | `7094477` | The security hardening, unified stress bands, and the whole local-first ML feature |
 | `d219408` | Fixes from the first two code reviews |
 | `be93046` | Fixes from the third review (clock sync, replay cache, reset safety) |
-| *(uncommitted)* | Follow-up bug fixes (`sig_nonce`, startup replay-cache reset, clock-synced header auth + onboarding signing, `_recent_lock` snapshots + async DB offload, unified `StressLevel` bands) |
+| *(uncommitted)* | Neural ML + LoRA upgrade (`spec_version=2` 14→16→8→1 MLP + rank-4 LoRA adapters, pure-NumPy hub retraining, `RoBERTa-Burnout-LoRA` INT8 ONNX export & signed Android download, plus Goldfish review hardening fixes) |
 
 ---
 
@@ -74,8 +74,10 @@ All three parts now use the same bands, always compared with `>=`:
 
 ### What option B does
 
-1. **One shared definition.** `src/shared/friday_model_spec.json` holds the 14 inputs, the bands, the training settings and the starting weights. Kotlin (`com.friday.node.ml`) and Python (`src/backend/ml`) both read it. `ml_parity_cases.json` (40 cases) checks that both give identical results.
-2. **The model** is logistic regression over 14 inputs: z-scores against the user's own baseline, raw counts, typing speed flags, screen time, time of day and app category. It is tiny (microseconds to run, about 100 KB of code) and easy to explain.
+1. **One shared definition.** `src/shared/friday_model_spec.json` (`spec_version = 2`) holds the 14 inputs, the bands, the training settings, the frozen `14 → 16 → 8 → 1` base MLP weights, and the rank-4 LoRA adapter defaults. Kotlin (`com.friday.node.ml`) and Python (`src/backend/ml`) both read it, verified by `ml_parity_cases.json` and `ml_lora_step_parity.json`.
+2. **Two real neural/LoRA paths on Android:**
+   - **Behavioral Stress (`StressModel` + `OnlineTrainer`):** A 3-layer MLP with frozen base matrices and trainable rank-4 LoRA adapters `(A1, B1, A2, B2)` + head deltas `(dW3, db3)` updated via on-device backpropagation and synced with the NumPy backprop trainer on the hub (`src/backend/ml/train.py`, keeping `requirements.txt` free of PyTorch).
+   - **Notification/Text Burnout (`BurnoutLoraEngine`):** Merges `roberta-base` with the fine-tuned PEFT LoRA adapter (`src/backend/models/roberta-burnout-lora/`), exports a quantized INT8 ONNX model (`ml/export_roberta_lora_onnx.py`), serves it via signed/SHA-256-verified `/api/models/roberta-burnout-lora.*`, and scores sanitized notification telemetry locally inside `FRIDAYForegroundService` using `onnxruntime-android:1.18.0` and `RobertaTokenizer`.
 3. **Day-one behaviour matches the old rules.** The starting weights were fitted to the old rule engine (average difference 4.76 points), so nothing jumps for existing users. The "flow state" guardrail stays a rule outside the model, so deep work is never scored as stress.
 4. **Real confidence:** `round(100 × data × coverage × (0.5 + 0.5 × certainty))`. "Data" grows with baseline samples up to 30, "coverage" is the share of inputs actually available, and "certainty" is how far the prediction is from 50/50. Below 5 samples the dashboard shows "Learning…".
 5. **The user teaches it.** The dashboard asks "Does this feel right?" (😌 Calmer, 👍 About right, 😣 More stressed), at most once per 15 minutes. Each answer takes one small training step on the phone. Weights stay within ±3 of the defaults, so a few odd answers cannot wreck the model.
@@ -150,7 +152,7 @@ These were decided without asking, each with its risk if wrong:
 - **Cleartext `ws://` on the LAN.** Accepted for a trusted-Wi-Fi demo. Proper fix: TLS, or limiting cleartext to local addresses.
 - **Older app builds against the new hub.** They are rejected, because the frames they send are exactly what an attacker could replay. Update the app and hub together.
 - **One shared secret for every phone.** Anyone with the secret can upload or reset any device's data. Per-device keys would be needed to change that.
-- **LoRA leftovers** (`src/backend/models/roberta-burnout-lora/`, `scripts/train_model.py`). They are not used and not in git (ignored), and were left on disk for the owner to decide.
+- **LoRA fine-tuning & export scripts** (`src/backend/models/roberta-burnout-lora/`, `src/backend/scripts/train_model.py`): source artifacts used by `ml/export_roberta_lora_onnx.py` to generate `friday_burnout_roberta_lora.onnx`; optional PyTorch/PEFT/ONNX export dependencies live in `src/backend/requirements-ml-export.txt` rather than runtime `requirements.txt`.
 - **Hard-coded dashboard numbers still to replace:** Memory match (`60 + samples`), Productivity (`(100 − stress) × 0.9`), Burnout, Fatigue and Social load formulas, and the fixed "Synced 2m ago" text. (The hub's `StressLevel` bands in `config.py` are now aligned to `<50` / `<65` / `<75` / `>=75`.)
 - **A pre-trained starting point.** The best option is to fit the starting weights to a public phone-usage dataset such as StudentLife, instead of to the old rules. Not started; the dataset's fields and licence need checking first.
 

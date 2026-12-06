@@ -1,68 +1,18 @@
-"""Hub retraining via PyTorch backpropagation through the frozen base MLP + trainable LoRA adapters.
+"""Hub retraining via pure-NumPy backpropagation through the frozen base MLP + trainable LoRA adapters.
 
-Base neural network layers stay frozen (requires_grad=False); only the low-rank adapters
-(A1, B1, A2, B2) and output head delta (dW3, db3) are fine-tuned with L2 anchoring toward defaults.
+Base neural network layers stay frozen; only the low-rank adapters (A1, B1, A2, B2) and output head
+delta (dW3, db3) are fine-tuned with L2 anchoring toward defaults, matching Kotlin OnlineTrainer.kt.
+Using NumPy keeps hub runtime lean (no PyTorch requirement at FastAPI startup) and avoids
+logit-clamping zero-gradient artifacts.
 """
 
 import math
 
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
+import numpy as np
 
 from .features import adapter_param_count, predict_p
 
-ITERATIONS = 400
-LR = 0.08
-
-
-class StressMlpLoRAModel(nn.Module):
-    """2-hidden-layer tanh MLP with frozen base weights and trainable rank-r LoRA matrices."""
-
-    def __init__(self, spec: dict, init_adapter: list[float], init_bias: float):
-        super().__init__()
-        mlp = spec["mlp"]
-        d_in = int(mlp["input_dim"])
-        h1, h2 = int(mlp["hidden_dims"][0]), int(mlp["hidden_dims"][1])
-        r = int(mlp["lora_rank"])
-        self.scale = float(mlp["lora_alpha"]) / r
-
-        self.register_buffer("base_w1", torch.tensor(mlp["base_w1"], dtype=torch.float64).view(h1, d_in))
-        self.register_buffer("base_b1", torch.tensor(mlp["base_b1"], dtype=torch.float64).view(h1))
-        self.register_buffer("base_w2", torch.tensor(mlp["base_w2"], dtype=torch.float64).view(h2, h1))
-        self.register_buffer("base_b2", torch.tensor(mlp["base_b2"], dtype=torch.float64).view(h2))
-        self.register_buffer("base_w3", torch.tensor(mlp["base_w3"], dtype=torch.float64).view(h2))
-        self.register_buffer("base_b3", torch.tensor(float(mlp["base_b3"]), dtype=torch.float64))
-
-        n_a1, n_b1 = r * d_in, h1 * r
-        n_a2, n_b2 = r * h1, h2 * r
-        off = 0
-        t = torch.tensor(init_adapter, dtype=torch.float64)
-        self.lora_a1 = nn.Parameter(t[off:off + n_a1].view(r, d_in).clone()); off += n_a1
-        self.lora_b1 = nn.Parameter(t[off:off + n_b1].view(h1, r).clone()); off += n_b1
-        self.lora_a2 = nn.Parameter(t[off:off + n_a2].view(r, h1).clone()); off += n_a2
-        self.lora_b2 = nn.Parameter(t[off:off + n_b2].view(h2, r).clone()); off += n_b2
-        self.head_dw3 = nn.Parameter(t[off:off + h2].view(h2).clone())
-        self.head_db3 = nn.Parameter(torch.tensor(float(init_bias), dtype=torch.float64))
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        w1 = self.base_w1 + self.scale * (self.lora_b1 @ self.lora_a1)
-        h1 = torch.tanh(F.linear(x, w1, self.base_b1))
-        w2 = self.base_w2 + self.scale * (self.lora_b2 @ self.lora_a2)
-        h2 = torch.tanh(F.linear(h1, w2, self.base_b2))
-        w3 = self.base_w3 + self.head_dw3
-        return torch.clamp(h2 @ w3 + (self.base_b3 + self.head_db3), -60.0, 60.0)
-
-    def flat_adapter(self) -> list[float]:
-        with torch.no_grad():
-            parts = [
-                self.lora_a1.reshape(-1),
-                self.lora_b1.reshape(-1),
-                self.lora_a2.reshape(-1),
-                self.lora_b2.reshape(-1),
-                self.head_dw3.reshape(-1),
-            ]
-            return [float(v) for v in torch.cat(parts).tolist()]
+ITERATIONS = 500
 
 
 def should_retrain(n_labelled: int, n_new_since_last: int, spec) -> bool:
@@ -81,68 +31,129 @@ def logloss(samples, weights, bias, spec=None) -> float:
     return total / len(samples)
 
 
+def _unpack_adapter(adapter: np.ndarray, d_in: int, h1: int, h2: int, r: int):
+    off = 0
+    a1 = adapter[off:off + r * d_in].reshape(r, d_in); off += r * d_in
+    b1 = adapter[off:off + h1 * r].reshape(h1, r); off += h1 * r
+    a2 = adapter[off:off + r * h1].reshape(r, h1); off += r * h1
+    b2 = adapter[off:off + h2 * r].reshape(h2, r); off += h2 * r
+    dw3 = adapter[off:off + h2]
+    return a1, b1, a2, b2, dw3
+
+
+def _backprop_batch(
+    X: np.ndarray,
+    y: np.ndarray,
+    adapter: np.ndarray,
+    bias: float,
+    spec: dict,
+) -> tuple[np.ndarray, float]:
+    """Compute exact mean cross-entropy gradients w.r.t. (adapter, bias) without zeroing past |z|>60."""
+    mlp = spec["mlp"]
+    d_in = int(mlp["input_dim"])
+    h1_dim, h2_dim = int(mlp["hidden_dims"][0]), int(mlp["hidden_dims"][1])
+    r = int(mlp["lora_rank"])
+    scale = float(mlp["lora_alpha"]) / r
+
+    base_w1 = np.asarray(mlp["base_w1"], dtype=np.float64).reshape(h1_dim, d_in)
+    base_b1 = np.asarray(mlp["base_b1"], dtype=np.float64)
+    base_w2 = np.asarray(mlp["base_w2"], dtype=np.float64).reshape(h2_dim, h1_dim)
+    base_b2 = np.asarray(mlp["base_b2"], dtype=np.float64)
+    base_w3 = np.asarray(mlp["base_w3"], dtype=np.float64)
+    base_b3 = float(mlp["base_b3"])
+
+    a1, b1, a2, b2, dw3 = _unpack_adapter(adapter, d_in, h1_dim, h2_dim, r)
+    n = float(X.shape[0])
+
+    # Forward pass
+    w1_eff = base_w1 + scale * (b1 @ a1)
+    h1 = np.tanh(X @ w1_eff.T + base_b1)
+    w2_eff = base_w2 + scale * (b2 @ a2)
+    h2 = np.tanh(h1 @ w2_eff.T + base_b2)
+    w3_eff = base_w3 + dw3
+    z3 = np.clip(h2 @ w3_eff + (base_b3 + bias), -60.0, 60.0)
+    p = 1.0 / (1.0 + np.exp(-z3))
+
+    # Backward pass: exact dL/dz3 = (p - y) / N
+    g3 = (p - y) / n
+    grad_db3 = float(np.sum(g3))
+    grad_dw3 = h2.T @ g3
+
+    delta2 = np.outer(g3, w3_eff) * (1.0 - h2 * h2)
+    u2 = h1 @ a2.T
+    grad_b2 = scale * (delta2.T @ u2)
+    grad_a2 = scale * ((delta2 @ b2).T @ h1)
+
+    delta1 = (delta2 @ w2_eff) * (1.0 - h1 * h1)
+    u1 = X @ a1.T
+    grad_b1 = scale * (delta1.T @ u1)
+    grad_a1 = scale * ((delta1 @ b1).T @ X)
+
+    grad_flat = np.concatenate([
+        grad_a1.reshape(-1),
+        grad_b1.reshape(-1),
+        grad_a2.reshape(-1),
+        grad_b2.reshape(-1),
+        grad_dw3.reshape(-1),
+    ])
+    return grad_flat, grad_db3
+
+
 def lora_sgd_step(adapter: list[float], bias: float, x: list[float], y: int, spec: dict) -> tuple[list[float], float]:
-    """Single-sample PyTorch backprop SGD step matching Kotlin OnlineTrainer.step exactly."""
+    """Single-sample NumPy backprop step matching Kotlin OnlineTrainer.step identically."""
     tr = spec["training"]
     lr = float(tr["lr"])
     l2 = float(tr["l2"])
     clip = float(tr["clip"])
-    defaults = torch.tensor(spec["defaults"]["weights"], dtype=torch.float64)
-
-    net = StressMlpLoRAModel(spec, adapter, bias)
-    logits = net(torch.tensor(x, dtype=torch.float64).unsqueeze(0)).squeeze(0)
-    loss = F.binary_cross_entropy_with_logits(logits, torch.tensor(float(y), dtype=torch.float64))
-    loss.backward()
-
-    params = [net.lora_a1, net.lora_b1, net.lora_a2, net.lora_b2, net.head_dw3]
-    offset = 0
-    with torch.no_grad():
-        for p in params:
-            n = p.numel()
-            d_slice = defaults[offset:offset + n].view_as(p)
-            p.copy_(torch.clamp(p - lr * (p.grad + l2 * (p - d_slice)), d_slice - clip, d_slice + clip))
-            offset += n
-        net.head_db3.copy_(torch.clamp(net.head_db3 - lr * net.head_db3.grad, -clip, clip))
-    return net.flat_adapter(), float(net.head_db3.item())
+    defaults = np.asarray(spec["defaults"]["weights"], dtype=np.float64)
+    w = np.asarray(adapter, dtype=np.float64)
+    grad, gb = _backprop_batch(
+        np.asarray(x, dtype=np.float64).reshape(1, -1),
+        np.asarray([float(y)], dtype=np.float64),
+        w,
+        float(bias),
+        spec,
+    )
+    nw = np.clip(w - lr * (grad + l2 * (w - defaults)), defaults - clip, defaults + clip)
+    nb = float(np.clip(float(bias) - lr * gb, -clip, clip))
+    return [float(v) for v in nw.tolist()], nb
 
 
 def train(samples: list[dict], init_w, init_b, spec) -> dict:
     t = spec["training"]
     data = sorted(samples, key=lambda s: s["ts"])
     n_hold = max(math.ceil(t["holdout_fraction"] * len(data)), t["min_accept_samples"])
-    fit, hold = data[: len(data) - n_hold], data[len(data) - n_hold:]
+    if len(data) <= n_hold:
+        fit = data
+        hold = data
+    else:
+        fit, hold = data[: len(data) - n_hold], data[len(data) - n_hold:]
 
     n_adapter = adapter_param_count(spec)
-    init_list = list(init_w) if len(init_w) == n_adapter else list(spec["defaults"]["weights"])
-    defaults = torch.tensor(spec["defaults"]["weights"], dtype=torch.float64)
-    clip = float(t["clip"])
-    l2 = float(t["l2"])
+    defaults = np.asarray(spec["defaults"]["weights"], dtype=np.float64)
+    if len(init_w) == n_adapter:
+        w = np.asarray(init_w, dtype=np.float64).copy()
+        b = float(init_b)
+    else:
+        w = defaults.copy()
+        b = float(spec["defaults"]["bias"])
 
-    net = StressMlpLoRAModel(spec, init_list, float(init_b))
-    X = torch.tensor([s["features"] for s in fit], dtype=torch.float64)
-    y = torch.tensor([float(s["label"]) for s in fit], dtype=torch.float64)
-    params = [net.lora_a1, net.lora_b1, net.lora_a2, net.lora_b2, net.head_dw3]
+    lr = float(t["lr"])
+    l2 = float(t["l2"])
+    clip = float(t["clip"])
+    X = np.asarray([s["features"] for s in fit], dtype=np.float64)
+    y = np.asarray([float(s["label"]) for s in fit], dtype=np.float64)
 
     for _ in range(ITERATIONS):
-        net.zero_grad()
-        logits = net(X)
-        loss = F.binary_cross_entropy_with_logits(logits, y)
-        loss.backward()
-        with torch.no_grad():
-            offset = 0
-            for p in params:
-                n = p.numel()
-                d_slice = defaults[offset:offset + n].view_as(p)
-                p.copy_(torch.clamp(p - LR * (p.grad + l2 * (p - d_slice)), d_slice - clip, d_slice + clip))
-                offset += n
-            net.head_db3.copy_(torch.clamp(net.head_db3 - LR * net.head_db3.grad, -clip, clip))
+        grad, gb = _backprop_batch(X, y, w, b, spec)
+        w = np.clip(w - lr * (grad + l2 * (w - defaults)), defaults - clip, defaults + clip)
+        b = float(np.clip(b - lr * gb, -clip, clip))
 
-    weights = net.flat_adapter()
-    bias = float(net.head_db3.item())
+    weights = [float(v) for v in w.tolist()]
     return {
         "weights": weights,
-        "bias": bias,
+        "bias": b,
         "holdout_ids": [s["id"] for s in hold],
-        "holdout_logloss": logloss(hold, weights, bias, spec),
+        "holdout_logloss": logloss(hold, weights, b, spec),
         "trained_until_ts": fit[-1]["ts"],
     }

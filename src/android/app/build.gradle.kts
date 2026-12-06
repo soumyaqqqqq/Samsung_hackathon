@@ -19,6 +19,9 @@ android {
         versionName = "1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+        }
     }
 
     signingConfigs {
@@ -51,9 +54,9 @@ android {
     buildFeatures {
         compose = true
     }
-    // Shared model spec (src/shared) is read by both the app and the Python hub. Java resources
-    // (not assets) so plain JVM unit tests load it the same way as the app.
-    sourceSets["main"].resources.srcDir("../../shared")
+    // Shared model spec (src/shared) is read by both the app and the Python hub. Exclude
+    // test-only parity fixtures from the APK while keeping runtime friday_model_spec.json.
+    sourceSets["main"].resources.directories.add("../../shared")
     packaging {
         resources {
             excludes += setOf("ml_parity_cases.json", "ml_lora_step_parity.json", "roberta_tokenizer_cases.json")

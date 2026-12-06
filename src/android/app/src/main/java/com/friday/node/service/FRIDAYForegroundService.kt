@@ -34,16 +34,19 @@ class FRIDAYForegroundService : Service() {
     private lateinit var discoveryManager: DiscoveryManager
     private var contextBuilder: ContextObjectBuilder? = null
     private var contextPushJob: Job? = null
+    private var burnoutEvalJob: Job? = null
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val notifStateLock = Any()
 
-    // Rolling window of the last 9 stress score evaluations
+    // Rolling window of the last 9 stress score evaluations (guarded by notifStateLock)
     private val stressHistory = mutableListOf<Int>()
 
     // Cached last notification package only (no notification text on lock screen)
     private var lastInterceptedPkg: String? = null
 
-    private var lastNotificationUpdateTime = 0L
-    private var lastReportedStressCategory = ""
+    @Volatile private var lastNotificationUpdateTime = 0L
+    @Volatile private var lastReportedStressCategory = ""
+    @Volatile private var lastBurnoutInferMs = 0L
     @Volatile
     private var isServiceStarted = false
     @Volatile
@@ -68,10 +71,16 @@ class FRIDAYForegroundService : Service() {
                 "com.friday.node.NOTIFICATION_INTERCEPTED" -> {
                     builder.recordNotification()
                     val pkg = intent.getStringExtra("package_name")
+                    val title = intent.getStringExtra("title") ?: ""
+                    val content = intent.getStringExtra("content") ?: ""
+                    val suppressed = intent.getBooleanExtra("is_suppressed", false)
                     if (pkg != null) {
                         lastInterceptedPkg = pkg
                     }
                     updateNotificationLayout()
+                    if (!suppressed && BatteryOptimizer.getCurrentMode() != BatteryOptimizer.RuntimeMode.GHOST) {
+                        scheduleBurnoutEvaluation(pkg ?: "Phone", "$title. $content".trim())
+                    }
                 }
                 "com.friday.node.LIVE_NOTIF_SIGNAL" -> {
                     val pkg = intent.getStringExtra("EXTRA_PACKAGE_ID") ?: ""
@@ -109,6 +118,48 @@ class FRIDAYForegroundService : Service() {
         }
     }
 
+    private fun scheduleBurnoutEvaluation(packageName: String, localText: String) {
+        if (localText.isBlank()) return
+        val now = System.currentTimeMillis()
+        val cooldownMs = when (BatteryOptimizer.getCurrentMode()) {
+            BatteryOptimizer.RuntimeMode.GHOST -> return
+            BatteryOptimizer.RuntimeMode.AWARE -> 30_000L
+            BatteryOptimizer.RuntimeMode.ACTIVE -> 15_000L
+        }
+        val builder = contextBuilder ?: return
+        val appSwitches = builder.appSwitchCount
+        val notifCount = builder.notificationCount
+        val typingDelay = if (builder.typingEventCount > 0) builder.totalTypingDelayMs / builder.typingEventCount else 0L
+        val prompt = com.friday.node.ml.BurnoutLoraEngine.formatTelemetryPrompt(
+            appName = packageName.substringAfterLast('.').ifBlank { "Phone" },
+            hour = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY),
+            sessionMinutes = ((now - serviceStartMs) / 60_000L).toInt().coerceAtLeast(1),
+            notificationsCount = notifCount,
+            typingCadenceMs = typingDelay,
+            text = localText
+        )
+
+        burnoutEvalJob?.cancel()
+        burnoutEvalJob = serviceScope.launch {
+            val elapsed = System.currentTimeMillis() - lastBurnoutInferMs
+            if (elapsed < cooldownMs) {
+                delay(cooldownMs - elapsed)
+            }
+            if (BatteryOptimizer.getCurrentMode() == BatteryOptimizer.RuntimeMode.GHOST) return@launch
+            lastBurnoutInferMs = System.currentTimeMillis()
+            val pred = com.friday.node.ml.BurnoutLoraEngine.predictBurnout(this@FRIDAYForegroundService, prompt)
+                ?: return@launch
+            builder.setBurnoutScore(pred.scorePct, lastBurnoutInferMs)
+            sendBroadcast(Intent("com.friday.node.BURNOUT_UPDATED").apply {
+                setPackage(this@FRIDAYForegroundService.packageName)
+                putExtra("burnout_score", pred.scorePct)
+                putExtra("burnout_source", pred.source)
+            })
+        }
+    }
+
+    @Volatile private var serviceStartMs = System.currentTimeMillis()
+
     private fun updateNotificationLayout(force: Boolean = false) {
         val now = System.currentTimeMillis()
         val currentMode = BatteryOptimizer.getCurrentMode()
@@ -116,6 +167,9 @@ class FRIDAYForegroundService : Service() {
             BatteryOptimizer.RuntimeMode.GHOST -> 60_000L
             BatteryOptimizer.RuntimeMode.AWARE -> 45_000L
             BatteryOptimizer.RuntimeMode.ACTIVE -> 25_000L
+        }
+        if (!force && (now - lastNotificationUpdateTime < minIntervalMs)) {
+            return
         }
 
         val builder = contextBuilder
@@ -134,14 +188,18 @@ class FRIDAYForegroundService : Service() {
                 recordBaseline = false
             )
             val currentCategory = result.cognitiveLoadStatus
-            val categoryShifted = (currentCategory != lastReportedStressCategory)
-
-            if (!force && !categoryShifted && (now - lastNotificationUpdateTime < minIntervalMs)) {
-                return@launch
+            val shouldNotify = synchronized(notifStateLock) {
+                val categoryShifted = (currentCategory != lastReportedStressCategory)
+                val tsNow = System.currentTimeMillis()
+                if (!force && !categoryShifted && (tsNow - lastNotificationUpdateTime < minIntervalMs)) {
+                    false
+                } else {
+                    lastNotificationUpdateTime = tsNow
+                    lastReportedStressCategory = currentCategory
+                    true
+                }
             }
-
-            lastNotificationUpdateTime = now
-            lastReportedStressCategory = currentCategory
+            if (!shouldNotify) return@launch
 
             val notif = buildCustomStressNotification(result, appSwitches, typingDelay, notifications)
             withContext(Dispatchers.Main) {
@@ -265,9 +323,17 @@ class FRIDAYForegroundService : Service() {
             else -> "Stable"
         }
 
-        stressHistory.add(stressScore)
-        if (stressHistory.size > 9) {
-            stressHistory.removeAt(0)
+        val displayHistory = ArrayList<Int>()
+        synchronized(notifStateLock) {
+            stressHistory.add(stressScore)
+            if (stressHistory.size > 9) {
+                stressHistory.removeAt(0)
+            }
+            val padCount = 9 - stressHistory.size
+            for (i in 0 until padCount) {
+                displayHistory.add(20 + i * 5)
+            }
+            displayHistory.addAll(stressHistory)
         }
 
         val recommendationText = result.empatheticRecommendation
@@ -324,15 +390,7 @@ class FRIDAYForegroundService : Service() {
             setInt(R.id.notif_icon_bg, "setColorFilter", Color.parseColor(scoreColorHex))
             setTextViewText(R.id.notif_description, recommendationText)
 
-            // Setup dynamic trend bars based on rolling history
-            val displayHistory = ArrayList<Int>()
-            val padCount = 9 - stressHistory.size
-            for (i in 0 until padCount) {
-                // Pad early history with a gentle ramp
-                displayHistory.add(20 + i * 5)
-            }
-            displayHistory.addAll(stressHistory)
-
+            // Trend bars built from snapshot taken under notifStateLock above
             val barIds = arrayOf(
                 R.id.notif_bar_1, R.id.notif_bar_2, R.id.notif_bar_3,
                 R.id.notif_bar_4, R.id.notif_bar_5, R.id.notif_bar_6,
@@ -348,8 +406,8 @@ class FRIDAYForegroundService : Service() {
 
                 // Capsule color matching stress level
                 val barCapsuleRes = when {
-                    histScore >= 75 -> R.drawable.capsule_red
-                    histScore >= 50 -> R.drawable.capsule_orange
+                    histScore >= StressBands.CRITICAL -> R.drawable.capsule_red
+                    histScore >= StressBands.ELEVATED -> R.drawable.capsule_orange
                     else -> R.drawable.capsule_green
                 }
 
@@ -435,6 +493,7 @@ class FRIDAYForegroundService : Service() {
             try {
                 val (contextObject, result) = synchronized(builder) { builder.buildAndReset(recordBaseline = false) to builder.lastResult }
                 recordMlSample(result) // the reset above closes this window
+                sendBroadcast(Intent("com.friday.node.WINDOW_CLOSED").setPackage(packageName))
                 wsManager.sendEvent(contextObject.toString())
                 Log.d(TAG, "Immediate context snapshot pushed to hub.")
             } catch (e: Exception) {

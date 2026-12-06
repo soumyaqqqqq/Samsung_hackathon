@@ -172,4 +172,15 @@ class ModelStoreTest {
         assertEquals(AcceptResult.ACCEPTED, store.considerHubUpdate(update(good, (0 until 6).map { "h$it" }, until = 1000), 0))
         assertEquals(AcceptResult.REJECTED_DUPLICATE, store.considerHubUpdate(update(good, (0 until 6).map { "h$it" }, until = 1000), 0))
     }
+
+    @Test
+    fun activeSnapshotFallsBackToDefaultOnIncompatibleSpecVersion() {
+        val repo = InMemoryMlRepository()
+        repo.saveModel(MlModel("old-v1", 1, DoubleArray(14) { 1.0 }, 0.0, "local", 1L, null, true), activate = true)
+        val store = ModelStore(repo, spec)
+        val (ver, w, b) = store.activeSnapshot()
+        assertEquals("default", ver)
+        assertArrayEquals(spec.defaultWeights, w, 0.0)
+        assertEquals(spec.defaultBias, b, 0.0)
+    }
 }

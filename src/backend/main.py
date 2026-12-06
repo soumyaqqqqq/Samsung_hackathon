@@ -4,6 +4,7 @@ FastAPI app, WebSocket handlers, local-only data/admin controls, and voice relay
 """
 
 import asyncio
+from collections import OrderedDict, defaultdict
 import hashlib
 import hmac
 import json
@@ -109,11 +110,12 @@ def _is_allowed_ws_origin(origin: Optional[str]) -> bool:
 
 
 def _verify_auth_headers(conn) -> bool:
-    """Verify signed X-Friday-Timestamp + X-Friday-Signature auth (headers or query params)."""
+    """Verify signed X-Friday-Timestamp + X-Friday-Signature auth (with optional X-Friday-Nonce replay defense)."""
     headers = {k.lower(): v for k, v in conn.headers.items()}
     query = getattr(conn, "query_params", {}) or {}
     ts_str = headers.get("x-friday-timestamp") or query.get("ts")
     sig = headers.get("x-friday-signature") or query.get("sig")
+    nonce = headers.get("x-friday-nonce") or query.get("nonce")
     if not ts_str or not sig:
         return False
     try:
@@ -125,6 +127,11 @@ def _verify_auth_headers(conn) -> bool:
     if settings.hmac_secret_is_default and not _is_local_connection(conn):
         # The default secret ships in the repo and the APK, so a signature made with it proves nothing.
         return False
+    if nonce:
+        if not (isinstance(nonce, str) and len(nonce) <= 128):
+            return False
+        ok = verify_hmac(f"friday-auth:{ts_val}:{nonce}".encode("utf-8"), str(sig))
+        return ok and _remember_signature(f"hdr:{sig}")
     return verify_hmac(f"friday-auth:{ts_val}".encode("utf-8"), str(sig))
 
 
@@ -168,8 +175,11 @@ class ConnectionManager:
 
     def hydrate_from_db(self, db_store: SQLiteStore):
         """Load decrypted persisted state from SQLite on startup."""
-        self.recent_apps_history[:] = db_store.get_recent_apps(limit=4)
-        self.recent_tabs_history[:] = db_store.get_recent_tabs(limit=3)
+        apps = db_store.get_recent_apps(limit=4)
+        tabs = db_store.get_recent_tabs(limit=3)
+        with _recent_lock:
+            self.recent_apps_history[:] = apps
+            self.recent_tabs_history[:] = tabs
         self.latest_contexts.clear()
         for session_id, ctx_dict in db_store.get_context_snapshots(limit=10):
             self.latest_contexts[session_id] = ctx_dict
@@ -209,6 +219,10 @@ recent_apps_history = conn_mgr.recent_apps_history
 recent_tabs_history = conn_mgr.recent_tabs_history
 
 
+# Both histories are updated from worker threads (asyncio.to_thread) and read from the event loop.
+_recent_lock = threading.Lock()
+
+
 def _recent_tabs_snapshot(limit: Optional[int] = None) -> list[dict]:
     with _recent_lock:
         items = recent_tabs_history if limit is None else recent_tabs_history[:limit]
@@ -224,12 +238,14 @@ def _recent_apps_snapshot() -> list[dict]:
 
 
 def _laptop_status_payload(include_tabs: bool = True) -> dict:
-    return {
-        "type": "LAPTOP_STATUS",
-        "laptop_active": len(laptop_connections) > 0,
-        "recent_tabs": _recent_tabs_snapshot(limit=3) if include_tabs else [],
-        "timestamp": int(time.time() * 1000),
-    }
+    return _sign_outgoing(
+        {
+            "type": "LAPTOP_STATUS",
+            "laptop_active": len(laptop_connections) > 0,
+            "recent_tabs": _recent_tabs_snapshot(limit=3) if include_tabs else [],
+            "timestamp": int(time.time() * 1000),
+        }
+    )
 
 
 async def broadcast_laptop_status():
@@ -266,10 +282,6 @@ def get_app_details(package_name: str) -> dict:
 
     name = package_name.split(".")[-1].capitalize()
     return {"name": name, "icon": "category", "color": "#757575"}
-
-
-# Both histories are updated from worker threads (asyncio.to_thread) and the event loop.
-_recent_lock = threading.Lock()
 
 
 def update_recent_apps(package_name: str):
@@ -574,18 +586,30 @@ def verify_hmac(payload_bytes: bytes, signature: str) -> bool:
 
 
 SIG_MAX_AGE_S = 300
-SIG_MAX_FUTURE_S = 30  # the phone corrects its clock from LAPTOP_STATUS.timestamp, so little skew remains
-_seen_signatures: dict[str, float] = {}
+SIG_MAX_FUTURE_S = 30  # the phone corrects its clock from signed LAPTOP_STATUS.timestamp
+_SEEN_SIG_MAX = 10_000
+_seen_signatures: OrderedDict[str, float] = OrderedDict()
 _seen_lock = threading.Lock()
+_ml_device_locks: defaultdict[str, threading.Lock] = defaultdict(threading.Lock)
+_ml_locks_guard = threading.Lock()
+
+
+def _get_ml_device_lock(device_id: str) -> threading.Lock:
+    with _ml_locks_guard:
+        return _ml_device_locks[device_id]
 
 
 def _remember_signature(sig: str) -> bool:
     """False if this exact signed frame was already accepted inside the validity window (replay)."""
     now = time.time()
+    cutoff = now - (SIG_MAX_AGE_S + SIG_MAX_FUTURE_S)
     with _seen_lock:
-        for old, seen_at in list(_seen_signatures.items()):
-            if now - seen_at > SIG_MAX_AGE_S + SIG_MAX_FUTURE_S:
-                del _seen_signatures[old]
+        while _seen_signatures:
+            _, oldest_seen = next(iter(_seen_signatures.items()))
+            if oldest_seen < cutoff or len(_seen_signatures) >= _SEEN_SIG_MAX:
+                _seen_signatures.popitem(last=False)
+            else:
+                break
         if sig in _seen_signatures:
             return False
         _seen_signatures[sig] = now
@@ -612,29 +636,48 @@ def _handle_ml_sync(data: dict) -> dict:
         return {"type": "ML_SAMPLES_ACK", "ids": []}
     n = len(ML_SPEC["features"])
     adapter_n = ml_store.adapter_param_count(ML_SPEC)
+    spec_ver = int(ML_SPEC["spec_version"])
     good = [s for s in samples if isinstance(s, dict) and ml_store.valid_sample(s, n)]
-    ids = ml_store.upsert_samples(db, device_id, good)
-    model = data.get("current_model")
-    if isinstance(model, dict) and isinstance(model.get("version"), str) and 0 < len(model["version"]) <= 64 \
-            and ml_store.finite_numbers(model.get("weights"), adapter_n) and ml_store.finite_numbers([model.get("bias")], 1):
-        ml_store.save_model(db, device_id, model["version"], "device", model["weights"], model["bias"])
+    with _get_ml_device_lock(device_id):
+        ids = ml_store.upsert_samples(db, device_id, good, spec_version=spec_ver)
+        model = data.get("current_model")
+        if isinstance(model, dict) and isinstance(model.get("version"), str) and 0 < len(model["version"]) <= 64 \
+                and ml_store.finite_numbers(model.get("weights"), adapter_n) and ml_store.finite_numbers([model.get("bias")], 1):
+            ml_store.save_model(
+                db, device_id, model["version"], "device", model["weights"], model["bias"], spec_version=spec_ver
+            )
     return {"type": "ML_SAMPLES_ACK", "ids": ids}
 
 
 def _maybe_retrain(device_id) -> Optional[dict]:
     """Retrain on this device's labels when enough new ones arrived; returns a MODEL_UPDATE or None."""
-    if not db or not isinstance(device_id, str):
+    if not db or not isinstance(device_id, str) or not device_id:
         return None
-    samples = ml_store.labelled_samples(db, device_id)
-    since = ml_store.last_training_ts(db, device_id)
-    n_new = sum(1 for s in samples if since is None or s["ts"] > since)
-    if not ml_train.should_retrain(len(samples), n_new, ML_SPEC):
+    spec_ver = int(ML_SPEC["spec_version"])
+    try:
+        with _get_ml_device_lock(device_id):
+            samples = ml_store.labelled_samples(db, device_id, spec_version=spec_ver)
+            since = ml_store.last_training_ts(db, device_id)
+            n_new = sum(1 for s in samples if since is None or s["ts"] > since)
+            if not ml_train.should_retrain(len(samples), n_new, ML_SPEC):
+                return None
+            w, b, _ = ml_store.latest_weights(db, device_id, ML_SPEC)
+            r = ml_train.train(samples, w, b, ML_SPEC)
+            version = f"hub-{device_id}-{int(time.time())}"
+            ml_store.save_model(
+                db,
+                device_id,
+                version,
+                "hub",
+                r["weights"],
+                r["bias"],
+                max(s["ts"] for s in samples),
+                spec_version=spec_ver,
+            )
+            return {"type": "MODEL_UPDATE", "version": version, "spec_version": spec_ver, **r}
+    except Exception as exc:
+        logger.warning("ML retrain failed for device %s: %s", device_id, exc)
         return None
-    w, b, _ = ml_store.latest_weights(db, device_id, ML_SPEC)
-    r = ml_train.train(samples, w, b, ML_SPEC)
-    version = f"hub-{device_id}-{int(time.time())}"
-    ml_store.save_model(db, device_id, version, "hub", r["weights"], r["bias"], max(s["ts"] for s in samples))
-    return {"type": "MODEL_UPDATE", "version": version, "spec_version": ML_SPEC["spec_version"], **r}
 
 
 def validate_context_object(data: dict) -> tuple[bool, str]:
@@ -729,8 +772,9 @@ async def delete_my_data(request: FastAPIRequest):
     deleted_tables = await asyncio.to_thread(db.delete_my_data)
     deleted_memories = await asyncio.to_thread(chroma.clear_all) if chroma else 0
     conn_mgr.latest_contexts.clear()
-    conn_mgr.recent_apps_history.clear()
-    conn_mgr.recent_tabs_history.clear()
+    with _recent_lock:
+        conn_mgr.recent_apps_history.clear()
+        conn_mgr.recent_tabs_history.clear()
     conn_mgr.last_notified_laptop_url = None
     conn_mgr.last_notified_laptop_by_device.clear()
     conn_mgr.last_notified_laptop_timestamp = 0
@@ -746,25 +790,33 @@ _ONNX_MODEL_PATH = _ONNX_MODEL_DIR / "friday_burnout_roberta_lora.onnx"
 _ONNX_META_PATH = _ONNX_MODEL_DIR / "friday_burnout_roberta_lora.meta.json"
 
 
+def _read_onnx_meta_sync() -> dict:
+    """Fail-closed ONNX metadata reader: requires both .onnx binary and valid 64-hex sha256."""
+    if not (_ONNX_MODEL_PATH.is_file() and _ONNX_META_PATH.is_file()):
+        return _sign_outgoing({"available": False})
+    try:
+        meta = json.loads(_ONNX_META_PATH.read_text(encoding="utf-8"))
+        sha = meta.get("sha256")
+        if not (isinstance(sha, str) and len(sha) == 64 and all(c in "0123456789abcdefABCDEF" for c in sha)):
+            return _sign_outgoing({"available": False})
+        return _sign_outgoing(
+            {
+                "available": True,
+                "version": str(meta.get("version") or "roberta-burnout-lora-int8-v1"),
+                "sha256": sha.lower(),
+                "size_bytes": _ONNX_MODEL_PATH.stat().st_size,
+            }
+        )
+    except Exception:
+        return _sign_outgoing({"available": False})
+
+
 @app.get("/api/models/roberta-burnout-lora.meta", tags=["ml"])
 async def roberta_lora_model_meta(request: FastAPIRequest):
-    """Return metadata and SHA-256 checksum for the quantized RoBERTa-Burnout-LoRA ONNX bundle."""
+    """Return signed metadata and SHA-256 checksum for the quantized RoBERTa-Burnout-LoRA ONNX bundle."""
     if settings.ENFORCE_HMAC and not (_is_local_connection(request) or _verify_auth_headers(request)):
         raise HTTPException(status_code=403, detail="Authentication required")
-    if not _ONNX_MODEL_PATH.is_file():
-        return {"available": False}
-    meta = {}
-    if _ONNX_META_PATH.is_file():
-        try:
-            meta = json.loads(_ONNX_META_PATH.read_text(encoding="utf-8"))
-        except Exception:
-            meta = {}
-    return {
-        "available": True,
-        "version": meta.get("version", "roberta-burnout-lora-int8-v1"),
-        "sha256": meta.get("sha256"),
-        "size_bytes": _ONNX_MODEL_PATH.stat().st_size,
-    }
+    return await asyncio.to_thread(_read_onnx_meta_sync)
 
 
 @app.get("/api/models/roberta-burnout-lora.onnx", tags=["ml"])
@@ -772,7 +824,8 @@ async def roberta_lora_model_download(request: FastAPIRequest):
     """Stream the quantized RoBERTa-Burnout-LoRA INT8 ONNX model to authenticated Android clients."""
     if settings.ENFORCE_HMAC and not (_is_local_connection(request) or _verify_auth_headers(request)):
         raise HTTPException(status_code=403, detail="Authentication required")
-    if not _ONNX_MODEL_PATH.is_file():
+    meta = await asyncio.to_thread(_read_onnx_meta_sync)
+    if not meta.get("available"):
         raise HTTPException(status_code=404, detail="RoBERTa LoRA ONNX model not exported on hub")
     return FileResponse(
         path=str(_ONNX_MODEL_PATH),
@@ -927,7 +980,7 @@ async def simulate_disconnect(request: FastAPIRequest):
         "user_state": {"stress_score": 0},
     }
     if db:
-        db.save_context_snapshot(demo_id, json.dumps(mock_ctx), time.time())
+        await asyncio.to_thread(db.save_context_snapshot, demo_id, json.dumps(mock_ctx), time.time())
 
     await handle_device_disconnect(demo_id)
     return {
@@ -1350,11 +1403,14 @@ async def android_ws(websocket: WebSocket):
 
             if msg_type == "ML_RESET":
                 reset_device = data.get("device_id")
-                # ACK only after a real delete; otherwise the phone keeps its reset pending and retries.
+                # ACK only after a real delete under the device's ML lock so concurrent retrains cannot resurrect rows.
                 if not (isinstance(reset_device, str) and reset_device and db):
                     await websocket.send_json({"error": "ml_reset_failed"})
                     continue
-                await asyncio.to_thread(ml_store.delete_device, db, reset_device)
+                def _locked_delete(dev_id: str):
+                    with _get_ml_device_lock(dev_id):
+                        ml_store.delete_device(db, dev_id)
+                await asyncio.to_thread(_locked_delete, reset_device)
                 await websocket.send_json({"type": "ML_RESET_ACK"})
                 continue
 

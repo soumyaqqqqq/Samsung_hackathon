@@ -142,10 +142,11 @@ class VoiceAssistantManager(private val context: Context) {
             return
         }
 
-        val (authTs, authSig) = com.friday.node.utils.CryptoUtils.signAuthHeaders(context)
+        val (authTs, authNonce, authSig) = com.friday.node.utils.CryptoUtils.signAuthHeadersWithNonce(context)
         val request = Request.Builder()
             .url(voiceUrl)
             .header("X-Friday-Timestamp", authTs)
+            .header("X-Friday-Nonce", authNonce)
             .header("X-Friday-Signature", authSig)
             .build()
 
@@ -217,10 +218,11 @@ class VoiceAssistantManager(private val context: Context) {
             return
         }
 
-        val (authTs, authSig) = com.friday.node.utils.CryptoUtils.signAuthHeaders(context)
+        val (authTs, authNonce, authSig) = com.friday.node.utils.CryptoUtils.signAuthHeadersWithNonce(context)
         val request = Request.Builder()
             .url(voiceUrl)
             .header("X-Friday-Timestamp", authTs)
+            .header("X-Friday-Nonce", authNonce)
             .header("X-Friday-Signature", authSig)
             .build()
 

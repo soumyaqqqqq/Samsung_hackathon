@@ -5,6 +5,7 @@ Burnout tracking, self-critical language detection, emotional longitudinal trend
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from typing import Any
@@ -56,8 +57,8 @@ class WellbeingAgent:
             burnout_language = bool(_BURNOUT_PATTERNS.search(text_input))
             crisis_detected = detect_crisis(text_input)
 
-        # Retrieve recent stress history from DB
-        recent_logs = db.recent_stress_logs(user_id=user_id, limit=20) if db else []
+        # Retrieve recent stress history from DB without blocking the event loop
+        recent_logs = await asyncio.to_thread(db.recent_stress_logs, user_id=user_id, limit=20) if db else []
         sustained_high = self._sustained_high_stress(recent_logs)
 
         burnout_risk = self._calculate_burnout_risk(
@@ -109,7 +110,7 @@ class WellbeingAgent:
         burnout_language: bool,
     ) -> str:
         risk_score = 0
-        if stress_score >= 80:
+        if stress_score >= 75:
             risk_score += 3
         elif stress_score >= 65:
             risk_score += 2

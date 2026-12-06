@@ -128,7 +128,8 @@ class MainActivity : ComponentActivity() {
     private var isConnected = mutableStateOf(false)
     private var stressScore = mutableStateOf(0)
     private var burnoutScore = mutableStateOf<Int?>(null)
-    private var burnoutModelSource = mutableStateOf("MLP-LoRA")
+    private var burnoutModelSource = mutableStateOf("Awaiting alert")
+    private var lastBurnoutUpdateMs = 0L
     private var appSwitchesCount = mutableStateOf(0)
     private var averageTypingCadenceMs = mutableStateOf(0L)
     private var notificationsCount = mutableStateOf(0)
@@ -229,7 +230,20 @@ class MainActivity : ComponentActivity() {
                     // Dashboard scores the current window so far, same meaning as the service's samples.
                     appSwitchesCount.value = 0
                     notificationsCount.value = 0
+                    if (burnoutScore.value != null && System.currentTimeMillis() - lastBurnoutUpdateMs > 30 * 60_000L) {
+                        burnoutScore.value = null
+                        burnoutModelSource.value = "Awaiting alert"
+                    }
                     recalculateLocalStress()
+                }
+                "com.friday.node.BURNOUT_UPDATED" -> {
+                    val s = intent.getIntExtra("burnout_score", -1)
+                    if (s >= 0) {
+                        burnoutScore.value = s.coerceIn(0, 100)
+                        burnoutModelSource.value = intent.getStringExtra("burnout_source") ?: "RoBERTa-LoRA INT8"
+                        lastBurnoutUpdateMs = System.currentTimeMillis()
+                        isModelDownloadedState.value = com.friday.node.ml.BurnoutLoraEngine.isModelAvailable(this@MainActivity)
+                    }
                 }
                 "com.friday.node.NOTIFICATION_INTERCEPTED" -> {
                     val pkg = intent.getStringExtra("package_name") ?: ""
@@ -239,10 +253,6 @@ class MainActivity : ComponentActivity() {
                     lastNotification.value = "$title: $content ($pkg)"
                     notificationsCount.value += 1
                     recalculateLocalStress()
-                    evaluateBurnoutWithRobertaLora(
-                        appName = getAppNameFromPackage(pkg),
-                        text = "$title. $content".trim()
-                    )
                     timelineEvents.add(0, TimelineEvent("Alert Muted", "$title ($pkg)", timeStr, "notification"))
                     if (timelineEvents.size > 50) timelineEvents.removeAt(timelineEvents.lastIndex)
                     attentionTasks.add(JSONObject().apply {
@@ -266,6 +276,10 @@ class MainActivity : ComponentActivity() {
                     val resolvedIp = DiscoveryManager.getResolvedHubIp()
                     if (!resolvedIp.isNullOrBlank() && hubIp.value.isBlank()) {
                         hubIp.value = resolvedIp
+                    }
+                    if (connected) {
+                        isModelDownloadedState.value = com.friday.node.ml.BurnoutLoraEngine.isModelAvailable(this@MainActivity)
+                        notifyPendingOnboardingIfNeeded()
                     }
                 }
                 "com.friday.node.LOCATION_CHANGED" -> {
@@ -393,12 +407,13 @@ class MainActivity : ComponentActivity() {
 
         updateBufferedEventsCount()
         loadPersistedUserCollections()
-        isModelDownloadedState.value = LocalFallbackEngine.isModelDownloaded(this)
+        isModelDownloadedState.value = com.friday.node.ml.BurnoutLoraEngine.isModelAvailable(this)
 
         val filter = IntentFilter().apply {
             addAction("com.friday.node.APP_SWITCH_DETECTED")
             addAction("com.friday.node.TYPING_CADENCE_DETECTED")
             addAction("com.friday.node.NOTIFICATION_INTERCEPTED")
+            addAction("com.friday.node.BURNOUT_UPDATED")
             addAction("com.friday.node.BATTERY_MODE_CHANGED")
             addAction("com.friday.node.CONNECTION_STATE_CHANGED")
             addAction("com.friday.node.ACTION_RECEIVED")
@@ -432,6 +447,8 @@ class MainActivity : ComponentActivity() {
                         checkPermissionsState()
                         recalculateLocalStress()
                         updateBufferedEventsCount()
+                        getSharedPreferences("friday_settings", Context.MODE_PRIVATE)
+                            .edit().putBoolean("onboarding_hub_sync_pending", true).apply()
                     })
                 } else {
                     MainContainer()
@@ -504,7 +521,7 @@ class MainActivity : ComponentActivity() {
         }
         if (connected) triggerTelemetryRefresh {}
         checkPermissionsState()
-        isModelDownloadedState.value = LocalFallbackEngine.isModelDownloaded(this)
+        isModelDownloadedState.value = com.friday.node.ml.BurnoutLoraEngine.isModelAvailable(this)
         updateBufferedEventsCount()
         startSessionTimer()
     }
@@ -516,7 +533,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        com.friday.node.ml.BurnoutLoraEngine.release()
         try { voiceAssistantManager.cancel() } catch (_: Exception) {}
         try { unregisterReceiver(telemetryReceiver) } catch (e: Exception) { Log.e(TAG, "Unregister failed: ${e.message}") }
     }
@@ -608,6 +624,18 @@ class MainActivity : ComponentActivity() {
     }
 
     private var lastStressCalcTimeMs = 0L
+    private var stressCalcJob: kotlinx.coroutines.Job? = null
+
+    private fun notifyPendingOnboardingIfNeeded() {
+        val prefs = getSharedPreferences("friday_settings", Context.MODE_PRIVATE)
+        if (!prefs.getBoolean("onboarding_hub_sync_pending", false)) return
+        val deviceId = Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID) ?: "android_node"
+        val svc = OnboardingService(this, OnboardingConfigManager(this))
+        lifecycleScope.launch(Dispatchers.IO) {
+            svc.notifyBackendOfCompletion(deviceId)
+            prefs.edit().putBoolean("onboarding_hub_sync_pending", false).apply()
+        }
+    }
 
     private fun recalculateLocalStress() {
         val now = System.currentTimeMillis()
@@ -620,7 +648,8 @@ class MainActivity : ComponentActivity() {
         val screenSec = ((now - sessionStartTimeMs) / 1000L).toInt().coerceAtLeast(0)
         val currentPkg = recentApp.value.takeIf { it != "None" }
 
-        lifecycleScope.launch(Dispatchers.Default) {
+        stressCalcJob?.cancel()
+        stressCalcJob = lifecycleScope.launch(Dispatchers.Default) {
             val result = LocalFallbackEngine.evaluateOfflineContext(
                 appSwitchesCount = switches,
                 averageTypingCadenceMs = cadence,
@@ -657,27 +686,6 @@ class MainActivity : ComponentActivity() {
                 if (result.stressScore >= StressBands.FOCUS_SHIELD) {
                     stressSpikeTime.value = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date())
                 }
-            }
-        }
-    }
-
-    private fun evaluateBurnoutWithRobertaLora(appName: String, text: String) {
-        val sessionMins = ((System.currentTimeMillis() - sessionStartTimeMs) / 60_000L).toInt().coerceAtLeast(1)
-        val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
-        val prompt = com.friday.node.ml.BurnoutLoraEngine.formatTelemetryPrompt(
-            appName = appName,
-            hour = hour,
-            sessionMinutes = sessionMins,
-            notificationsCount = notificationsCount.value,
-            typingCadenceMs = averageTypingCadenceMs.value,
-            text = text
-        )
-        lifecycleScope.launch(Dispatchers.Default) {
-            val prediction = com.friday.node.ml.BurnoutLoraEngine.predictBurnout(this@MainActivity, prompt)
-                ?: return@launch
-            withContext(Dispatchers.Main) {
-                burnoutScore.value = prediction.scorePct
-                burnoutModelSource.value = prediction.source
             }
         }
     }
@@ -934,25 +942,47 @@ class MainActivity : ComponentActivity() {
                         onHubIpChanged = { hubIp.value = it },
                         onHubPortChanged = { hubPort.value = it },
                         onConnectHub = {
-                            if (hubIp.value.isNotEmpty()) WebSocketManager.getInstance().connect("ws://${hubIp.value}:${hubPort.value}/ws/android")
+                            if (hubIp.value.isNotEmpty()) {
+                                WebSocketManager.getInstance().connect(
+                                    "ws://${hubIp.value}:${hubPort.value}/ws/android",
+                                    force = true
+                                )
+                            }
                         },
                         onManageMemories = { showMemoriesDialog.value = true },
                         onManageDevices = { showDevicesDialog.value = true },
-                        onDownloadModel = { showToast("Rule-based engine is active on-device; legacy Phi-3 download disabled.") },
+                        onDownloadModel = {
+                            val httpUrl = WebSocketManager.getInstance().getServerHttpUrl()
+                            if (httpUrl == null) {
+                                showToast("Connect to Hub first to sync RoBERTa-LoRA ONNX.")
+                            } else {
+                                lifecycleScope.launch(Dispatchers.IO) {
+                                    val ok = com.friday.node.ml.BurnoutLoraEngine.syncFromHubIfNeeded(this@MainActivity, httpUrl)
+                                    withContext(Dispatchers.Main) {
+                                        isModelDownloadedState.value = com.friday.node.ml.BurnoutLoraEngine.isModelAvailable(this@MainActivity)
+                                        showToast(if (ok) "RoBERTa-LoRA INT8 model ready on device." else "Model sync failed or model not exported on Hub.")
+                                    }
+                                }
+                            }
+                        },
                         onResetModel = {
                             lifecycleScope.launch(Dispatchers.IO) {
                                 com.friday.node.ml.ModelStore.get(this@MainActivity).reset()
                                 WebSocketManager.getInstance().requestMlReset()
                                 withContext(Dispatchers.Main) {
+                                    burnoutScore.value = null
+                                    burnoutModelSource.value = "Awaiting alert"
                                     recalculateLocalStress()
                                     showToast("Model reset to defaults")
                                 }
                             }
                         },
                         onDeleteModel = {
-                            LocalFallbackEngine.deleteModel(this@MainActivity)
+                            com.friday.node.ml.BurnoutLoraEngine.deleteLocalModel(this@MainActivity)
                             isModelDownloadedState.value = false
-                            showToast("Legacy model files deleted.")
+                            burnoutScore.value = null
+                            burnoutModelSource.value = "Awaiting alert"
+                            showToast("RoBERTa-LoRA ONNX file deleted.")
                         },
                         onCancelDownload = {},
                         onSimulateDrop = { simulateNetworkDrop(this@MainActivity) },
@@ -1035,12 +1065,12 @@ class MainActivity : ComponentActivity() {
                             Text("No memories stored yet.", fontStyle = FontStyle.Italic, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         } else {
                             LazyColumn(modifier = Modifier.heightIn(max = 220.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                items(localMemories.size) { i ->
+                                items(localMemories.size, key = { localMemories[it] }) { i ->
                                     val memText = localMemories[i]
                                     Row(modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f), RoundedCornerShape(8.dp)).padding(horizontal = 10.dp, vertical = 6.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                                         Text(memText, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface, modifier = Modifier.weight(1f))
                                         IconButton(onClick = {
-                                            localMemories.removeAt(i)
+                                            localMemories.remove(memText)
                                             lifecycleScope.launch(Dispatchers.IO) {
                                                 RoomDatabase.getInstance(this@MainActivity).removeSavedItem("memory", memText)
                                             }
@@ -1097,12 +1127,13 @@ class MainActivity : ComponentActivity() {
                             Text("No devices linked.", fontStyle = FontStyle.Italic, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         } else {
                             LazyColumn(modifier = Modifier.heightIn(max = 220.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                items(localDevices.size) { i ->
-                                    val (name, status) = localDevices[i]
+                                items(localDevices.size, key = { localDevices[it].first }) { i ->
+                                    val item = localDevices[i]
+                                    val (name, status) = item
                                     Row(modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f), RoundedCornerShape(8.dp)).padding(horizontal = 10.dp, vertical = 6.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                                         Column(modifier = Modifier.weight(1f)) { Text(name, fontSize = 13.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface); Text(status, fontSize = 9.sp, color = Color.Green, fontWeight = FontWeight.Bold) }
                                         TextButton(onClick = {
-                                            localDevices.removeAt(i)
+                                            localDevices.remove(item)
                                             lifecycleScope.launch(Dispatchers.IO) {
                                                 RoomDatabase.getInstance(this@MainActivity).removeSavedItem("device", name)
                                             }
@@ -1173,7 +1204,7 @@ class MainActivity : ComponentActivity() {
                         Text("③ Notification Density — ${notificationsCount.value} interrupts. High volume causes chronic cognitive load.", fontSize = 12.sp)
                         Text("④ Screen Session — ${sessionMins}m elapsed in current window.", fontSize = 12.sp)
                         Spacer(Modifier.height(6.dp))
-                        Text("Current index: ${stressScore.value}% — ${when { stressScore.value >= 75 -> "Elevated. Enable Focus Mode to suppress notifications."; stressScore.value >= 50 -> "Moderate. Try reducing multitasking."; else -> "Optimal. Steady focus." }}", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface)
+                        Text("Current index: ${stressScore.value}% — ${when { stressScore.value >= StressBands.CRITICAL -> "Elevated. Enable Focus Mode to suppress notifications."; stressScore.value >= StressBands.ELEVATED -> "Moderate. Try reducing multitasking."; else -> "Optimal. Steady focus." }}", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface)
                     }
                 },
                 confirmButton = { TextButton(onClick = { showExplainStressDialog.value = false }) { Text("Close", fontWeight = FontWeight.Bold) } }

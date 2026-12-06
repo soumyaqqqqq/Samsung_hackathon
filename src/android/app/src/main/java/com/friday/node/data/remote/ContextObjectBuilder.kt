@@ -86,6 +86,19 @@ class ContextObjectBuilder(private val context: Context) {
     // Event ingestion methods (called by services via broadcast)
     // ────────────────────────────────────────────────────────────────
 
+    @Volatile private var lastBurnoutScore: Int? = null
+    @Volatile private var lastBurnoutTimestampMs: Long = 0L
+
+    fun setBurnoutScore(scorePct: Int, timestampMs: Long = System.currentTimeMillis()) {
+        lastBurnoutScore = scorePct.coerceIn(0, 100)
+        lastBurnoutTimestampMs = timestampMs
+    }
+
+    fun clearBurnoutScore() {
+        lastBurnoutScore = null
+        lastBurnoutTimestampMs = 0L
+    }
+
     @Synchronized
     fun recordAppSwitch(packageName: String) {
         appSwitchCount++
@@ -235,6 +248,10 @@ class ContextObjectBuilder(private val context: Context) {
                 put("stress_band", offlineResult.band)
                 put("score_source", "device")
                 put("emotion_label", emotionLabel)
+                val burnout = lastBurnoutScore
+                if (burnout != null && (now - lastBurnoutTimestampMs) <= 30 * 60_000L) {
+                    put("burnout_score", burnout)
+                }
             })
 
             put("sensor_data", JSONObject().apply {

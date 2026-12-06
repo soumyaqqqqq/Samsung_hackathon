@@ -87,17 +87,18 @@ def export() -> dict:
 
     quantize_dynamic(
         model_input=str(FP32_ONNX),
-        model_output=str(INT8_ONNX),
+        model_output=str(INT8_ONNX.with_suffix(".onnx.tmp")),
         weight_type=QuantType.QInt8,
     )
     FP32_ONNX.unlink(missing_ok=True)
+    tmp_onnx = INT8_ONNX.with_suffix(".onnx.tmp")
 
     # Copy tokenizer vocab + merges into Android assets so tokenization always stays bundled offline.
     for fname in ("vocab.json", "merges.txt"):
         shutil.copy2(LORA_DIR / fname, ANDROID_TOK_DIR / fname)
 
-    # Build tokenizer parity cases + validate quantized ONNX inference against PyTorch output.
-    sess = ort.InferenceSession(str(INT8_ONNX), providers=["CPUExecutionProvider"])
+    # Validate quantized ONNX inference against PyTorch output and build parity cases.
+    sess = ort.InferenceSession(str(tmp_onnx), providers=["CPUExecutionProvider"])
     probe_texts = [
         sample_text,
         "[APP] WhatsApp [HOUR] 20 [SESSION_MIN] 15 [NOTIF] 1 [WPM] 42 [ERRORS] 1 [TEXT] Hey, dinner tonight?",
@@ -120,18 +121,26 @@ def export() -> dict:
         unpadded = tokenizer(txt, truncation=True, max_length=MAX_LENGTH)
         tok_cases.append({"text": txt, "input_ids": unpadded["input_ids"]})
 
+    delta = abs(float(np.clip(torch_out, 0.0, 1.0)) - int8_scores[0])
+    if delta > 0.15:
+        raise RuntimeError(f"INT8 quantization drift too large on sample prompt: delta={delta:.4f}")
+
     PARITY_TOK_FILE.write_text(json.dumps(tok_cases, indent=1) + "\n", encoding="utf-8")
 
-    sha256 = hashlib.sha256(INT8_ONNX.read_bytes()).hexdigest()
+    with tmp_onnx.open("rb") as f:
+        sha256 = hashlib.file_digest(f, "sha256").hexdigest()
     meta = {
         "version": "roberta-burnout-lora-int8-v1",
         "sha256": sha256,
-        "size_bytes": INT8_ONNX.stat().st_size,
+        "size_bytes": tmp_onnx.stat().st_size,
         "max_length": MAX_LENGTH,
         "torch_sample_logit": round(torch_out, 5),
         "int8_probe_scores": [round(s, 4) for s in int8_scores],
     }
-    META_FILE.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    tmp_meta = META_FILE.with_suffix(".json.tmp")
+    tmp_meta.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    tmp_onnx.replace(INT8_ONNX)
+    tmp_meta.replace(META_FILE)
     return meta
 
 

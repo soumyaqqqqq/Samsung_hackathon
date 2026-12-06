@@ -8,3 +8,7 @@
 -keepclassmembers class * {
     @android.webkit.JavascriptInterface <methods>;
 }
+
+# ONNX Runtime native JNI bindings
+-keep class ai.onnxruntime.** { *; }
+-dontwarn ai.onnxruntime.**

@@ -1,0 +1,9 @@
+# Optional offline dependencies used only by src/backend/ml/fit_defaults.py
+# and src/backend/ml/export_roberta_lora_onnx.py (not required by the FastAPI hub runtime).
+-r requirements.txt
+torch==2.3.0
+peft==0.19.1
+transformers==4.57.6
+onnx==1.17.0
+onnxruntime==1.26.0
+ml-dtypes==0.4.1

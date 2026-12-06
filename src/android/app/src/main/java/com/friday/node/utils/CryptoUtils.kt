@@ -34,6 +34,7 @@ object CryptoUtils {
     private const val PREFS_NAME = "friday_settings"
     private const val PREF_HMAC_SECRET = "hub_hmac_secret"
 
+    @Synchronized
     private fun getOrCreateKey(): SecretKey {
         val keyStore = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
         val existing = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
@@ -159,6 +160,7 @@ object CryptoUtils {
 
     /** Python repr() of a double (what the hub's json.dumps emits): positional for 1e-4 <= |v| < 1e16, else d.ddde±XX. */
     private fun pythonFloatRepr(v: Double): String {
+        if (!v.isFinite()) throw IllegalArgumentException("Non-finite float cannot be canonically serialized: $v")
         if (v == 0.0) return if (1.0 / v < 0) "-0.0" else "0.0"
         val bd = java.math.BigDecimal(v.toString()).stripTrailingZeros()
         val digits = bd.unscaledValue().abs().toString()
@@ -215,5 +217,13 @@ object CryptoUtils {
         val ts = ((System.currentTimeMillis() + hubClockOffsetMs) / 1000L).toString()
         val sig = hmacSha256Hex("friday-auth:$ts", getHubHmacSecret(context))
         return ts to sig
+    }
+
+    /** Replay-protected header tuple (timestamp, nonce, HMAC-SHA256 signature) for HTTP and WS upgrades. */
+    fun signAuthHeadersWithNonce(context: Context?): Triple<String, String, String> {
+        val ts = ((System.currentTimeMillis() + hubClockOffsetMs) / 1000L).toString()
+        val nonce = java.util.UUID.randomUUID().toString()
+        val sig = hmacSha256Hex("friday-auth:$ts:$nonce", getHubHmacSecret(context))
+        return Triple(ts, nonce, sig)
     }
 }

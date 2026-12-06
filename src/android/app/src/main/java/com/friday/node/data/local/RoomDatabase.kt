@@ -8,17 +8,19 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import com.friday.node.utils.CryptoUtils
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.launch
+import java.util.concurrent.Executors
 
 class RoomDatabase private constructor(private val context: Context) : SQLiteOpenHelper(context, DATABASE_NAME, null, DATABASE_VERSION) {
 
-    private val dbScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // Single-threaded serialized DB dispatcher guarantees ordered Welford persistence under rapid sensor updates.
+    private val dbScope = CoroutineScope(SupervisorJob() + Executors.newSingleThreadExecutor().asCoroutineDispatcher())
 
     companion object {
         private const val DATABASE_NAME = "friday_local.db"
-        private const val DATABASE_VERSION = 4
+        private const val DATABASE_VERSION = 5
         private const val TABLE_EVENTS = "events"
         private const val TABLE_PERSONAL_BASELINE = "personal_baseline"
         private const val TABLE_APP_ITEMS = "app_items"
@@ -117,6 +119,10 @@ class RoomDatabase private constructor(private val context: Context) : SQLiteOpe
         if (oldVersion < 4) {
             db.execSQL(SqliteMlRepository.CREATE_SAMPLES)
             db.execSQL(SqliteMlRepository.CREATE_MODELS)
+        }
+        if (oldVersion < 5) {
+            // Deactivate spec v1 linear weights on upgrade to spec v2 MLP+LoRA so v1 version names never mix with v2 weights.
+            db.execSQL("UPDATE ml_models SET active = 0 WHERE spec_version != 2")
         }
     }
 
