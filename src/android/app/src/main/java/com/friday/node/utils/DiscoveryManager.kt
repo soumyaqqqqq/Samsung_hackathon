@@ -130,6 +130,13 @@ class DiscoveryManager(
     }
 
     fun startSearching() {
+        val powerManager = context.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+        if (powerManager?.isInteractive == false ||
+            BatteryOptimizer.getCurrentMode() == BatteryOptimizer.RuntimeMode.GHOST
+        ) {
+            Log.d(TAG, "Skipping hub discovery while screen is off or in Ghost mode.")
+            return
+        }
         if (!hasNetwork()) {
             Log.i(TAG, "No active network; skipping hub discovery.")
             return
@@ -153,9 +160,9 @@ class DiscoveryManager(
                     nsdManager.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, discoveryListener)
                     discoveryTimeoutJob?.cancel()
                     discoveryTimeoutJob = scope.launch {
-                        delay(30_000L)
+                        delay(15_000L)
                         if (isDiscovering) {
-                            Log.i(TAG, "NSD discovery timeout (30s) reached. Stopping scan.")
+                            Log.i(TAG, "NSD discovery timeout (15s) reached. Stopping scan.")
                             stopSearching()
                         }
                     }
