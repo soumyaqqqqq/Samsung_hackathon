@@ -1,6 +1,6 @@
 # FRIDAY — Summary of Changes
 
-> **Superseded — not implemented in this repository.** This file describes a planned architecture (on-device Gemma, QR/PIN pairing, `/pair`, `/study`, `MainViewModel`) that was never merged; commit `399d1bd` is not in this history. For the current state see `ISSUES.md` (section 6, Local-first ML) and `project_architecture.md`. The hub **requires** `FRIDAY_HMAC_SECRET` for any phone on Wi-Fi.
+> **Superseded — not implemented in this repository.** This file describes a planned architecture (on-device Gemma, QR/PIN pairing, `/pair`, `/study`, `MainViewModel`) that was never merged; commit `399d1bd` is not in this history. For the current state see [ISSUES.md](./ISSUES.md) (section 6, Local-first ML) and [project_architecture.md](../architecture/project_architecture.md). The hub **requires** `FRIDAY_HMAC_SECRET` for any phone on Wi-Fi.
 
 As of 2026-11-28 · commit `399d1bd`
 

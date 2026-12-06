@@ -20,8 +20,8 @@ Real-time behavioral scoring pairs an on-device Android statistical Welford base
 ## Project Artefacts
 
 * **Source Code** — [src/](./src/) — Android app (`src/android/`), FastAPI Compute Hub (`src/backend/`), Chrome Extension (`src/laptop/`)
-* **Audit & Issue Tracker** — [ISSUES.md](./ISSUES.md)
-* **Technical Documentation** — [docs/](./docs/)
+* **Audit & Issue Tracker** — [docs/reviews/ISSUES.md](./docs/reviews/ISSUES.md)
+* **Technical Documentation** — [docs/README.md](./docs/README.md)
 
 ### Models & Engines Used
 

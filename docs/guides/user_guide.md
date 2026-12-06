@@ -20,7 +20,7 @@ Most digital assistants wait to be asked something. FRIDAY does not work that wa
 
 FRIDAY is a passive, ambient system that runs across your phone and laptop simultaneously. It watches how you work, not what you type, and uses that signal to protect your focus, triage your notifications, and rebuild your workspace when you return from a break. Everything it does runs on your own hardware. Nothing leaves your devices.
 
-![alt text](images/image.png)
+![alt text](../images/image.png)
 
 ## 2. Getting Started
 
@@ -50,7 +50,7 @@ FRIDAY monitors your typing pace and active window context. When it detects a su
 
 The decision to hold or deliver is governed by a mathematical scoring formula. If the computed score falls below a threshold of 40, FRIDAY suppresses the interruption entirely and logs the context silently. No alert, no badge, no vibration.
 
-![alt text](images/image2.jpg)
+![alt text](../images/image2.jpg)
 
 
 ### Notification Digest
@@ -58,7 +58,7 @@ The decision to hold or deliver is governed by a mathematical scoring formula. I
 When you pick up your phone after a long session, FRIDAY does not show you a wall of 50 missed alerts. Instead it shows a single digest card summarizing what happened while you were focused.
 
 Example output:
-![alt text](images/image3.jpg)
+![alt text](../images/image3.jpg)
 
 
 ---
@@ -75,7 +75,7 @@ If you confirm, FRIDAY reopens the full cluster together: related research tabs,
 
 Nothing is restored without your explicit confirmation.
 
-![alt text](images/image4.jpg)
+![alt text](../images/image4.jpg)
 
 ### Ghost Mode
 
@@ -94,7 +94,7 @@ Say the wake word **"FRIDAY"** near your phone, followed by a natural language r
 
 Voice is transcribed locally using a C++ audio engine (Whisper.cpp). The audio never leaves your device. Response time is under one second on standard hardware.
 
-![alt text](images/image5.png)
+![alt text](../images/image5.png)
 
 ## 4. Interface and Visual States
 
