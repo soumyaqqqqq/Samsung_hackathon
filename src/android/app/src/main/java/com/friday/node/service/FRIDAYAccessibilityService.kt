@@ -31,6 +31,11 @@ class FRIDAYAccessibilityService : AccessibilityService() {
     private var lastRecordedUrl: String? = null
     private var lastRecordedVideoId: String? = null
     private var lastRecordedMediaTitle: String? = null
+    private var lastWindowPackage = ""
+    private var lastWindowEventTimeMs = 0L
+    private val powerManager by lazy {
+        getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager
+    }
 
     private fun isPrivateOrSensitive(event: AccessibilityEvent, packageName: String, rootNode: AccessibilityNodeInfo?): Boolean {
         if (event.isPassword) return true
@@ -71,7 +76,12 @@ class FRIDAYAccessibilityService : AccessibilityService() {
             return
         }
 
-        if (BatteryOptimizer.getCurrentMode() == BatteryOptimizer.RuntimeMode.GHOST) {
+        if (powerManager?.isInteractive == false) {
+            return
+        }
+
+        val currentMode = BatteryOptimizer.getCurrentMode()
+        if (currentMode == BatteryOptimizer.RuntimeMode.GHOST) {
             clearActiveBrowserOrMediaState()
             return
         }
@@ -86,10 +96,18 @@ class FRIDAYAccessibilityService : AccessibilityService() {
                         clearActiveBrowserOrMediaState()
                         return
                     }
+                    val now = System.currentTimeMillis()
+                    val dedupWindowMs = if (currentMode == BatteryOptimizer.RuntimeMode.AWARE) 3_000L else 1_500L
+                    if (currentPackage == lastWindowPackage && (now - lastWindowEventTimeMs) < dedupWindowMs) {
+                        return
+                    }
+                    lastWindowPackage = currentPackage
+                    lastWindowEventTimeMs = now
+
                     val contextPacket = JSONObject().apply {
                         put("type", "app_switch")
                         put("package_name", currentPackage)
-                        put("timestamp", System.currentTimeMillis())
+                        put("timestamp", now)
                     }
 
                     WebSocketManager.getInstance().sendEvent(contextPacket.toString())
@@ -98,7 +116,7 @@ class FRIDAYAccessibilityService : AccessibilityService() {
                         put("type", "AMBIENT_CONTEXT_UPDATE")
                         put("payload", JSONObject().apply {
                             put("active_app", currentPackage)
-                            put("timestamp", System.currentTimeMillis())
+                            put("timestamp", now)
                             put("device_state", "ACTIVE")
                         })
                     }
@@ -107,7 +125,7 @@ class FRIDAYAccessibilityService : AccessibilityService() {
                     val localIntent = android.content.Intent("com.friday.node.APP_SWITCH_DETECTED").apply {
                         setPackage(packageName)
                         putExtra("package_name", currentPackage)
-                        putExtra("timestamp", System.currentTimeMillis())
+                        putExtra("timestamp", now)
                     }
                     sendBroadcast(localIntent)
 
@@ -129,7 +147,8 @@ class FRIDAYAccessibilityService : AccessibilityService() {
                 }
                 lastTypeTimestamp = currentTimestamp
 
-                if (keyCount >= 10) {
+                val typingBatchThreshold = if (currentMode == BatteryOptimizer.RuntimeMode.AWARE) 20 else 10
+                if (keyCount >= typingBatchThreshold) {
                     val averageCadenceMs = if (keyCount > 0) totalDeltaTime / keyCount else 0
 
                     val cadencePacket = JSONObject().apply {
@@ -153,7 +172,10 @@ class FRIDAYAccessibilityService : AccessibilityService() {
             }
 
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
-                if (BatteryOptimizer.getCurrentMode() != BatteryOptimizer.RuntimeMode.ACTIVE) {
+                if (currentMode != BatteryOptimizer.RuntimeMode.ACTIVE) {
+                    return
+                }
+                if (System.currentTimeMillis() - lastTrackTime < 5000L) {
                     return
                 }
                 if (currentPackage.isNotEmpty() && isTargetBrowserOrMediaApp(currentPackage)) {

@@ -9,9 +9,6 @@ import json
 import math
 
 import numpy as np
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
 
 from .features import FeatureInput, assess, featurize, flow_fires
 from .legacy_rules import legacy_score
@@ -42,6 +39,10 @@ def grid() -> list[FeatureInput]:
 
 
 def fit_base_mlp(spec) -> tuple[dict, list[float]]:
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+
     torch.manual_seed(42)
     pts = [i for i in grid() if not flow_fires(i, spec)]
     X = torch.tensor([featurize(i, spec)[0] for i in pts], dtype=torch.float32)

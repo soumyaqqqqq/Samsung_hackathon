@@ -98,18 +98,40 @@ class WebSocketManager private constructor() {
         }
     }
 
+    private fun isDeviceInteractiveAndAllowed(): Boolean {
+        if (com.friday.node.utils.BatteryOptimizer.getCurrentMode() ==
+            com.friday.node.utils.BatteryOptimizer.RuntimeMode.GHOST
+        ) {
+            return false
+        }
+        val pm = context?.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+        return pm?.isInteractive != false
+    }
+
     private fun attemptReconnection() {
         val url = serverUrl ?: return
+        if (!isDeviceInteractiveAndAllowed()) {
+            Log.d(TAG, "Deferring WebSocket reconnect while screen is off or in Ghost mode.")
+            return
+        }
         reconnectJob?.cancel()
-        val backoffMs = minOf(60_000L, 5_000L shl reconnectAttempts.coerceAtMost(4))
-        reconnectAttempts = (reconnectAttempts + 1).coerceAtMost(5)
+        val backoffMs = minOf(120_000L, 5_000L shl reconnectAttempts.coerceAtMost(5))
+        reconnectAttempts = (reconnectAttempts + 1).coerceAtMost(6)
         reconnectJob = wsScope.launch {
             delay(backoffMs)
-            if (!isConnected && serverUrl == url && activeConnectionId == null) {
+            if (!isConnected && serverUrl == url && activeConnectionId == null && isDeviceInteractiveAndAllowed()) {
                 Log.i(TAG, "Attempting automatic reconnection (attempt=$reconnectAttempts)...")
                 connect(url)
             }
         }
+    }
+
+    fun reconnectIfNeeded() {
+        val url = serverUrl ?: return
+        if (isConnected || activeConnectionId != null) return
+        if (!isDeviceInteractiveAndAllowed()) return
+        reconnectAttempts = 0
+        connect(url)
     }
 
     private fun broadcastConnChange(connected: Boolean) {
@@ -421,16 +443,15 @@ class WebSocketManager private constructor() {
 
     fun sendEvent(jsonPayload: String) {
         val ctx = context
-        val signedPayload = try {
-            val obj = JSONObject(jsonPayload)
-            CryptoUtils.signPayload(obj, ctx).toString()
-        } catch (_: Exception) {
-            jsonPayload
-        }
-
-        if (isConnected && webSocket != null) {
-            val success = webSocket?.send(signedPayload) == true
-            if (success) {
+        val socket = webSocket
+        if (isConnected && socket != null) {
+            val signedPayload = try {
+                val obj = JSONObject(jsonPayload)
+                CryptoUtils.signPayload(obj, ctx).toString()
+            } catch (_: Exception) {
+                jsonPayload
+            }
+            if (socket.send(signedPayload)) {
                 return
             }
         }
@@ -439,6 +460,19 @@ class WebSocketManager private constructor() {
             wsScope.launch {
                 try {
                     val json = JSONObject(jsonPayload)
+                    val type = json.optString("type", "")
+                        .ifEmpty { if (json.has("sensor_data")) "context_object" else "unknown" }
+
+                    // Ephemeral real-time stream signals have no replay value after disconnects;
+                    // persisting them floods SQLite/KeyStore AES-GCM and leaks stale telemetry on reconnect.
+                    if (type == "app_switch" ||
+                        type == "typing_metrics" ||
+                        type == "AMBIENT_CONTEXT_UPDATE" ||
+                        type == "LIVE_NOTIF_SIGNAL"
+                    ) {
+                        return@launch
+                    }
+
                     val meta = json.optJSONObject("metadata")
                     val rawMessageId = meta?.optString("message_id", "")
                         ?.ifEmpty { json.optString("message_id", "") }
@@ -447,8 +481,6 @@ class WebSocketManager private constructor() {
                     } else {
                         "msg_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
                     }
-                    val type = json.optString("type", "")
-                        .ifEmpty { if (json.has("sensor_data")) "context_object" else "unknown" }
                     val timestamp = json.optLong("timestamp", System.currentTimeMillis())
 
                     val db = RoomDatabase.getInstance(ctx)

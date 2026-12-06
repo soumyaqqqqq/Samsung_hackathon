@@ -51,13 +51,24 @@ class FRIDAYForegroundService : Service() {
     private var isServiceStarted = false
     @Volatile
     private var lastDiscoveryRestartMs = 0L
+    private val powerManager by lazy {
+        getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+    }
+
+    private fun isScreenInteractive(): Boolean = powerManager?.isInteractive != false
 
     private val sensorFeedReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val builder = contextBuilder ?: return
             when (intent?.action) {
-                Intent.ACTION_SCREEN_ON -> builder.onScreenStateChanged(true)
-                Intent.ACTION_SCREEN_OFF -> builder.onScreenStateChanged(false)
+                Intent.ACTION_SCREEN_ON -> {
+                    builder.onScreenStateChanged(true)
+                    WebSocketManager.getInstance().reconnectIfNeeded()
+                }
+                Intent.ACTION_SCREEN_OFF -> {
+                    builder.onScreenStateChanged(false)
+                    discoveryManager.stopSearching()
+                }
                 "com.friday.node.APP_SWITCH_DETECTED" -> {
                     val pkg = intent.getStringExtra("package_name") ?: "unknown"
                     builder.recordAppSwitch(pkg)
@@ -102,11 +113,18 @@ class FRIDAYForegroundService : Service() {
                 "com.friday.node.BATTERY_MODE_CHANGED" -> {
                     startContextPushLoop()
                     updateNotificationLayout(force = true)
+                    if (isScreenInteractive()) {
+                        WebSocketManager.getInstance().reconnectIfNeeded()
+                    }
                 }
                 "com.friday.node.CONNECTION_STATE_CHANGED" -> {
                     val isConnected = intent.getBooleanExtra("is_connected", false)
                     val now = System.currentTimeMillis()
-                    if (!isConnected && (now - lastDiscoveryRestartMs >= 30_000L)) {
+                    if (!isConnected &&
+                        isScreenInteractive() &&
+                        BatteryOptimizer.getCurrentMode() != BatteryOptimizer.RuntimeMode.GHOST &&
+                        (now - lastDiscoveryRestartMs >= 120_000L)
+                    ) {
                         lastDiscoveryRestartMs = now
                         discoveryManager.startSearching()
                     }
@@ -119,7 +137,7 @@ class FRIDAYForegroundService : Service() {
     }
 
     private fun scheduleBurnoutEvaluation(packageName: String, localText: String) {
-        if (localText.isBlank()) return
+        if (localText.isBlank() || !isScreenInteractive()) return
         val now = System.currentTimeMillis()
         val cooldownMs = when (BatteryOptimizer.getCurrentMode()) {
             BatteryOptimizer.RuntimeMode.GHOST -> return
@@ -145,7 +163,7 @@ class FRIDAYForegroundService : Service() {
             if (elapsed < cooldownMs) {
                 delay(cooldownMs - elapsed)
             }
-            if (BatteryOptimizer.getCurrentMode() == BatteryOptimizer.RuntimeMode.GHOST) return@launch
+            if (BatteryOptimizer.getCurrentMode() == BatteryOptimizer.RuntimeMode.GHOST || !isScreenInteractive()) return@launch
             lastBurnoutInferMs = System.currentTimeMillis()
             val pred = com.friday.node.ml.BurnoutLoraEngine.predictBurnout(this@FRIDAYForegroundService, prompt)
                 ?: return@launch
@@ -161,6 +179,7 @@ class FRIDAYForegroundService : Service() {
     @Volatile private var serviceStartMs = System.currentTimeMillis()
 
     private fun updateNotificationLayout(force: Boolean = false) {
+        if (!force && !isScreenInteractive()) return
         val now = System.currentTimeMillis()
         val currentMode = BatteryOptimizer.getCurrentMode()
         val minIntervalMs = when (currentMode) {
@@ -441,11 +460,12 @@ class FRIDAYForegroundService : Service() {
         contextPushJob = serviceScope.launch {
             Log.i(TAG, "Context push loop started (session: ${contextBuilder?.sessionId})")
             while (isActive) {
-                val intervalMs = when (BatteryOptimizer.getCurrentMode()) {
+                val baseIntervalMs = when (BatteryOptimizer.getCurrentMode()) {
                     BatteryOptimizer.RuntimeMode.GHOST -> 120_000L // Ghost mode: push every 120s
                     BatteryOptimizer.RuntimeMode.AWARE -> 60_000L  // Aware mode: push every 60s
                     BatteryOptimizer.RuntimeMode.ACTIVE -> 30_000L // Active mode: push every 30s
                 }
+                val intervalMs = if (isScreenInteractive()) baseIntervalMs else maxOf(baseIntervalMs, 180_000L)
 
                 delay(intervalMs)
 

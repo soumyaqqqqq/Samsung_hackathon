@@ -119,7 +119,7 @@ class FRIDAYNotificationListener : NotificationListenerService() {
 
         // Sprint 1 Privacy Sanitizer: Check sensitive blacklist policy
         val isSensitivePackage = sensitivePackagePrefixes.any { packageName.startsWith(it, ignoreCase = true) }
-        val isGhostMode = com.friday.node.utils.BatteryOptimizer.evaluateSystemState(this) ==
+        val isGhostMode = com.friday.node.utils.BatteryOptimizer.getCurrentMode() ==
             com.friday.node.utils.BatteryOptimizer.RuntimeMode.GHOST
         val isSuppressed = isSensitivePackage || isGhostMode
 

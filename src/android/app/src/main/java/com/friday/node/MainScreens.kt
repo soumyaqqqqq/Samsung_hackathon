@@ -415,8 +415,8 @@ fun AttentionPanel(
     tasks: List<JSONObject>,
     onAttentionClick: (JSONObject) -> Unit
 ) {
-    val displayTasks = remember(tasks.size, tasks.map { it.optString("action_id") }) {
-        getProcessedAttentionTasks(tasks).take(3)
+    val displayTasks by remember(tasks) {
+        derivedStateOf { getProcessedAttentionTasks(tasks).take(3) }
     }
     Card(shape = RoundedCornerShape(24.dp), colors = CardDefaults.cardColors(containerColor = ColorBlockCream), modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -875,8 +875,8 @@ fun ContinuityTab(
         }
 
         // Full attention list / simulate
-        val allTasks = remember(attentionTasks.size, attentionTasks.map { it.optString("action_id") }) {
-            getProcessedAttentionTasks(attentionTasks)
+        val allTasks by remember(attentionTasks) {
+            derivedStateOf { getProcessedAttentionTasks(attentionTasks) }
         }
         if (allTasks.isNotEmpty()) {
             Card(shape = RoundedCornerShape(24.dp), colors = CardDefaults.cardColors(containerColor = ColorBlockCream), modifier = Modifier.fillMaxWidth()) {
@@ -1575,12 +1575,13 @@ fun ProactiveOverlayScreen(
             Text(when (assistantState) { VoiceState.IDLE -> "Speak to FRIDAY"; VoiceState.RECORDING -> "FRIDAY is listening..."; VoiceState.TRANSCRIBING -> "FRIDAY is thinking..."; VoiceState.RESPONDING -> "FRIDAY's Response"; VoiceState.ERROR -> "Voice Error" }, fontSize = 44.sp, fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.W300, letterSpacing = (-0.96).sp, lineHeight = 48.sp, color = MaterialTheme.colorScheme.onBackground)
             Spacer(Modifier.height(40.dp))
 
-            val transition = rememberInfiniteTransition(label = "pulse")
-            val scale by transition.animateFloat(1f, 1.35f, infiniteRepeatable(tween(1200), RepeatMode.Restart), label = "scale")
-            val alpha by transition.animateFloat(0.6f, 0f, infiniteRepeatable(tween(1200), RepeatMode.Restart), label = "alpha")
-
             Box(modifier = Modifier.align(Alignment.CenterHorizontally).size(120.dp), contentAlignment = Alignment.Center) {
-                if (assistantState == VoiceState.RECORDING) Box(modifier = Modifier.fillMaxSize().graphicsLayer(scaleX = scale, scaleY = scale).clip(CircleShape).background(ColorBlockLime.copy(alpha = alpha)))
+                if (assistantState == VoiceState.RECORDING) {
+                    val transition = rememberInfiniteTransition(label = "pulse")
+                    val scale by transition.animateFloat(1f, 1.35f, infiniteRepeatable(tween(1200), RepeatMode.Restart), label = "scale")
+                    val alpha by transition.animateFloat(0.6f, 0f, infiniteRepeatable(tween(1200), RepeatMode.Restart), label = "alpha")
+                    Box(modifier = Modifier.fillMaxSize().graphicsLayer(scaleX = scale, scaleY = scale).clip(CircleShape).background(ColorBlockLime.copy(alpha = alpha)))
+                }
                 Box(
                     modifier = Modifier.size(80.dp).clip(CircleShape).background(if (assistantState == VoiceState.RECORDING) ColorBlockLime else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f)).clickable(onClick = onMicClick),
                     contentAlignment = Alignment.Center

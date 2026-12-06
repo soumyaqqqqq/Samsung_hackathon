@@ -209,10 +209,11 @@ class MainActivity : ComponentActivity() {
     private var isPostNotificationGranted = mutableStateOf(false)
 
     // ── Broadcast Receiver ───────────────────────────────────────────────────────
+    private val timelineTimeFormat = SimpleDateFormat("h:mm a", Locale.getDefault())
+
     private val telemetryReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            val sdf = SimpleDateFormat("h:mm a", Locale.getDefault())
-            val timeStr = sdf.format(Date())
+            val timeStr by lazy(LazyThreadSafetyMode.NONE) { timelineTimeFormat.format(Date()) }
             when (intent?.action) {
                 "com.friday.node.APP_SWITCH_DETECTED" -> {
                     val pkg = intent.getStringExtra("package_name") ?: "Unknown"
@@ -467,13 +468,13 @@ class MainActivity : ComponentActivity() {
                 val ms = System.currentTimeMillis() - sessionStartTimeMs
                 val mins = (ms / 60000).toInt()
                 val secs = ((ms / 1000) % 60).toInt()
-                val formatted = if (mins > 0) "${mins}m ${secs}s" else "${secs}s"
+                val formatted = if (mins > 0) "${mins}m" else "${secs}s"
                 if (formatted != focusTimeDisplay.value) {
                     withContext(Dispatchers.Main) {
                         focusTimeDisplay.value = formatted
                     }
                 }
-                delay(1000)
+                delay(if (mins > 0) 15_000L else 5_000L)
             }
         }
     }
@@ -639,7 +640,7 @@ class MainActivity : ComponentActivity() {
 
     private fun recalculateLocalStress() {
         val now = System.currentTimeMillis()
-        if (now - lastStressCalcTimeMs < 200L) return
+        if (now - lastStressCalcTimeMs < 500L) return
         lastStressCalcTimeMs = now
 
         val switches = appSwitchesCount.value
