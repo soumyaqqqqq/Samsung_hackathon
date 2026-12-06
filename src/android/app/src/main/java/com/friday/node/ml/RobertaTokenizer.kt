@@ -4,6 +4,7 @@ import android.content.res.AssetManager
 import org.json.JSONObject
 import java.io.InputStream
 import java.nio.charset.StandardCharsets
+import java.util.regex.Pattern
 
 /**
  * Pure-Kotlin RoBERTa byte-level BPE tokenizer matching HuggingFace RobertaTokenizer
@@ -14,20 +15,32 @@ class RobertaTokenizer(
     private val bpeRanks: Map<Pair<String, String>, Int>,
     val maxLength: Int = DEFAULT_MAX_LENGTH
 ) {
+    init {
+        require(maxLength >= 2) { "maxLength must be >= 2 for BOS/EOS framing (got $maxLength)" }
+    }
+
     private val bosId = vocab["<s>"] ?: 0
     private val padId = vocab["<pad>"] ?: 1
     private val eosId = vocab["</s>"] ?: 2
     private val unkId = vocab["<unk>"] ?: 3
 
     private val byteEncoder: Array<String> = buildByteEncoder()
-    private val bpeCache = HashMap<String, List<String>>()
+    private val bpeCache = object : LinkedHashMap<String, List<String>>(256, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<String>>?): Boolean =
+            size > MAX_BPE_CACHE_ENTRIES
+    }
 
     data class Encoded(val inputIds: LongArray, val attentionMask: LongArray, val unpaddedIds: IntArray)
 
+    fun clearCache() {
+        synchronized(bpeCache) { bpeCache.clear() }
+    }
+
     fun encode(text: String): Encoded {
         val tokens = ArrayList<Int>()
-        for (match in SPLIT_REGEX.findAll(text)) {
-            val rawBytes = match.value.toByteArray(StandardCharsets.UTF_8)
+        val matcher = SPLIT_PATTERN.matcher(text)
+        while (matcher.find()) {
+            val rawBytes = matcher.group().toByteArray(StandardCharsets.UTF_8)
             val encoded = buildString(rawBytes.size) {
                 for (b in rawBytes) append(byteEncoder[b.toInt() and 0xFF])
             }
@@ -92,18 +105,26 @@ class RobertaTokenizer(
 
     companion object {
         const val DEFAULT_MAX_LENGTH = 128
-        private val SPLIT_REGEX = Regex(
-            "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)|\\s+"
+        private const val MAX_BPE_CACHE_ENTRIES = 8192
+
+        // Match Python re's Unicode whitespace (\s including \u00A0 NBSP) alongside \p{L}/\p{N}.
+        private val SPLIT_PATTERN: Pattern = Pattern.compile(
+            "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\p{Z}\\s\\p{L}\\p{N}]+|[\\p{Z}\\s]+(?![^\\p{Z}\\s])|[\\p{Z}\\s]+"
         )
 
-        fun fromAssets(assets: AssetManager, basePath: String = "roberta_tokenizer"): RobertaTokenizer =
-            fromStreams(
-                assets.open("$basePath/vocab.json"),
-                assets.open("$basePath/merges.txt")
-            )
+        fun fromAssets(assets: AssetManager, basePath: String = "roberta_tokenizer"): RobertaTokenizer {
+            val vocabText = assets.open("$basePath/vocab.json").bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+            return assets.open("$basePath/merges.txt").use { mergesStream ->
+                parseVocabAndMerges(vocabText, mergesStream)
+            }
+        }
 
         fun fromStreams(vocabStream: InputStream, mergesStream: InputStream): RobertaTokenizer {
             val vocabText = vocabStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+            return mergesStream.use { mStream -> parseVocabAndMerges(vocabText, mStream) }
+        }
+
+        private fun parseVocabAndMerges(vocabText: String, mergesStream: InputStream): RobertaTokenizer {
             val vocabObj = JSONObject(vocabText)
             val vocab = HashMap<String, Int>(vocabObj.length())
             val keys = vocabObj.keys()

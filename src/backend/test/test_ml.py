@@ -179,17 +179,34 @@ class TrainTests(unittest.TestCase):
         self.assertLess(r["holdout_logloss"], logloss(hold, d["weights"], d["bias"], SPEC))
 
     def test_lora_frozen_base_and_two_step_backprop(self):
+        import json as _json
+        from ml.spec import DEFAULT_SPEC_PATH
         from ml.train import lora_sgd_step
 
         d = SPEC["defaults"]
-        base_snapshot = json.dumps(SPEC["mlp"])
+        base_snapshot = _json.dumps(SPEC["mlp"])
         x = [0.4] * 14
         w1, b1 = lora_sgd_step(d["weights"], d["bias"], x, 1, SPEC)
         w2, _ = lora_sgd_step(w1, b1, x, 1, SPEC)
         # Base MLP matrices remain untouched; LoRA adapter changes across steps
-        self.assertEqual(base_snapshot, json.dumps(SPEC["mlp"]))
+        self.assertEqual(base_snapshot, _json.dumps(SPEC["mlp"]))
         self.assertNotEqual(w1, d["weights"])
         self.assertNotEqual(w2[:56], w1[:56])  # A1 adapts once B1 became non-zero on step 1
+
+        # Verify pure-NumPy lora_sgd_step matches PyTorch parity fixture case
+        lora_case = _json.loads((DEFAULT_SPEC_PATH.parent / "ml_lora_step_parity.json").read_text())
+        s1_w, s1_b = lora_sgd_step(d["weights"], d["bias"], lora_case["features"], 1, SPEC)
+        s2_w, s2_b = lora_sgd_step(s1_w, s1_b, lora_case["features"], 1, SPEC)
+        for a, b in zip(s1_w, lora_case["after_step1_weights"]):
+            self.assertAlmostEqual(a, b, places=6)
+        self.assertAlmostEqual(s1_b, lora_case["after_step1_bias"], places=6)
+        for a, b in zip(s2_w, lora_case["after_step2_weights"]):
+            self.assertAlmostEqual(a, b, places=6)
+        self.assertAlmostEqual(s2_b, lora_case["after_step2_bias"], places=6)
+
+        # Extreme bias |z|>60 must keep non-zero gradient toward y=0 (matches OnlineTrainer.kt)
+        _, b_sat = lora_sgd_step(d["weights"], 80.0, [0.0] * 14, 0, SPEC)
+        self.assertLess(b_sat, 80.0)
 
     def test_clip_and_holdout(self):
         from ml.train import train
@@ -500,16 +517,92 @@ class HubSyncTests(unittest.TestCase):
             self.assertEqual(store.latest_weights(main_mod.db, "d1", SPEC)[2], "default")
 
     def test_roberta_lora_onnx_endpoints(self):
+        import hashlib
+        import hmac as hmac_mod
+        import tempfile
+        import time as _time
+        from unittest.mock import patch
+        import main as main_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            onnx_file = Path(tmp) / "m.onnx"
+            meta_file = Path(tmp) / "m.meta.json"
+            with patch.object(main_mod, "_ONNX_MODEL_PATH", onnx_file), patch.object(main_mod, "_ONNX_META_PATH", meta_file):
+                with self._client() as client:
+                    # Clean checkout without exported ONNX returns available=False & 404
+                    r_missing = client.get("/api/models/roberta-burnout-lora.meta")
+                    self.assertEqual(r_missing.status_code, 200)
+                    self.assertFalse(r_missing.json()["available"])
+                    self.assertEqual(client.get("/api/models/roberta-burnout-lora.onnx").status_code, 404)
+
+                    # Exported ONNX without valid meta sha256 fails closed
+                    payload = b"onnx-test-bytes"
+                    onnx_file.write_bytes(payload)
+                    meta_file.write_text(json.dumps({"sha256": None}), encoding="utf-8")
+                    self.assertFalse(client.get("/api/models/roberta-burnout-lora.meta").json()["available"])
+
+                    # Valid meta + binary -> signed meta response & downloadable binary
+                    sha = hashlib.sha256(payload).hexdigest()
+                    meta_file.write_text(json.dumps({"version": "v1", "sha256": sha}), encoding="utf-8")
+                    meta_resp = client.get("/api/models/roberta-burnout-lora.meta")
+                    self.assertEqual(meta_resp.status_code, 200)
+                    info = meta_resp.json()
+                    self.assertTrue(info["available"])
+                    self.assertEqual(info["sha256"], sha)
+                    self.assertIn("hmac_signature", info)
+                    dl = client.get("/api/models/roberta-burnout-lora.onnx")
+                    self.assertEqual(dl.status_code, 200)
+                    self.assertEqual(dl.content, payload)
+
+                    # LAN enforcement + single-use nonce header replay check
+                    self.settings.ENFORCE_HMAC = True
+                    orig_secret = self.settings.HMAC_SECRET
+                    self.settings.HMAC_SECRET = "a3f1c9e2b7d84f60a1b2c3d4e5f60718"
+                    try:
+                        blocked = client.get("/api/models/roberta-burnout-lora.meta", headers={"X-Forwarded-For": "1.2.3.4"})
+                        self.assertEqual(blocked.status_code, 403)
+                        ts = str(int(_time.time()))
+                        nonce = "nonce-1"
+                        sig = hmac_mod.new(
+                            self.settings.HMAC_SECRET.encode("utf-8"),
+                            f"friday-auth:{ts}:{nonce}".encode("utf-8"),
+                            hashlib.sha256,
+                        ).hexdigest()
+                        conn_ok = type("C", (), {"client": type("A", (), {"host": "192.168.1.9"})(), "headers": {"x-friday-timestamp": ts, "x-friday-nonce": nonce, "x-friday-signature": sig}, "query_params": {}})()
+                        self.assertTrue(main_mod._verify_auth_headers(conn_ok))
+                        # Reusing the same nonce+signature must be rejected
+                        self.assertFalse(main_mod._verify_auth_headers(conn_ok))
+                    finally:
+                        self.settings.HMAC_SECRET = orig_secret
+
+    def test_hub_model_sync_preserves_data_until_ts_and_spec_version(self):
+        import main as main_mod
+        from ml import store
+
         with self._client() as client:
-            meta = client.get("/api/models/roberta-burnout-lora.meta")
-            self.assertEqual(meta.status_code, 200)
-            info = meta.json()
-            self.assertTrue(info["available"])
-            self.assertEqual(len(info["sha256"]), 64)
-            # LAN access with ENFORCE_HMAC=true requires signed auth headers
-            self.settings.ENFORCE_HMAC = True
-            blocked = client.get("/api/models/roberta-burnout-lora.meta", headers={"X-Forwarded-For": "1.2.3.4"})
-            self.assertEqual(blocked.status_code, 403)
+            with client.websocket_connect("/ws/android") as ws:
+                ws.send_json(self._sync(self._samples(25)))
+                upd, _ = self._until(ws, "MODEL_UPDATE")
+                # Phone adopts hub model and sends it back on next sync; data_until_ts must remain intact.
+                sync_back = self._sync(self._samples(1, start=25))
+                sync_back["current_model"] = {"version": upd["version"], "weights": upd["weights"], "bias": upd["bias"]}
+                ws.send_json(sync_back)
+                self._until(ws, "ML_SAMPLES_ACK")
+            self.assertEqual(store.last_training_ts(main_mod.db, "d1"), 1024)
+            # Incompatible spec_version rows must be ignored by latest_weights
+            store.save_model(main_mod.db, "d1", "old-v1", "device", SPEC["defaults"]["weights"], 0.0, spec_version=1)
+            self.assertEqual(store.latest_weights(main_mod.db, "d1", SPEC)[2], upd["version"])
+
+    def test_seen_signatures_bounded(self):
+        import main as main_mod
+
+        with main_mod._seen_lock:
+            main_mod._seen_signatures.clear()
+        for i in range(main_mod._SEEN_SIG_MAX + 50):
+            self.assertTrue(main_mod._remember_signature(f"sig_{i}"))
+        with main_mod._seen_lock:
+            self.assertLessEqual(len(main_mod._seen_signatures), main_mod._SEEN_SIG_MAX)
+            main_mod._seen_signatures.clear()
 
 
 if __name__ == "__main__":

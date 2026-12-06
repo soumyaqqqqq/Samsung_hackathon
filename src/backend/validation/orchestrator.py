@@ -212,7 +212,7 @@ class Orchestrator:
         location = sensor.get("location")
 
         flags: dict[str, bool] = {
-            "burnout_risk": stress >= 80 and app_switches >= 20,
+            "burnout_risk": stress >= 75 and app_switches >= 20,
             "high_stress": stress >= 65 or bool(ctx.get("text_input")),
             "notification_overload": (
                 notif_count >= NOTIF_OVERLOAD_THRESHOLD
@@ -243,10 +243,15 @@ class Orchestrator:
                 results[name] = result
                 if name == "emotion" and isinstance(result, dict) and "stress_score" in result:
                     effective_state = dict(effective_ctx.get("user_state") or {})
-                    effective_state["stress_score"] = result["stress_score"]
-                    effective_state["emotion_label"] = result.get(
-                        "emotion_label", effective_state.get("emotion_label", "low")
-                    )
+                    # Respect on-device ML stress_score when supplied by the phone; fall back to EmotionAgent otherwise.
+                    if effective_state.get("stress_score") is None or isinstance(effective_state.get("stress_score"), bool):
+                        effective_state["stress_score"] = result["stress_score"]
+                        effective_state["emotion_label"] = result.get(
+                            "emotion_label", effective_state.get("emotion_label", "low")
+                        )
+                    else:
+                        from config import StressLevel
+                        effective_state["emotion_label"] = StressLevel.label(as_float(effective_state["stress_score"], 0.0))
                     effective_ctx = {**effective_ctx, "user_state": effective_state}
             except Exception as exc:
                 logger.exception("Agent '%s' raised: %s", name, exc)

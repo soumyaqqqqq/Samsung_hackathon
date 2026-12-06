@@ -254,6 +254,23 @@ class AgentsAndOrchestratorTests(unittest.TestCase):
         self.assertEqual(StressLevel.label(65.0), "high")
         self.assertEqual(StressLevel.label(75.0), "crisis")
 
+    def test_burnout_agent_uses_phone_lora_score_and_orchestrator_keeps_phone_stress(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SQLiteStore(os.path.join(tmp, "b.db"), os.path.join(tmp, ".k"))
+            orch = Orchestrator(db=store, chroma=DummyChroma(), laptop_connections={})
+            ctx = {
+                "metadata": {"timestamp": 1700000000000, "device_id": "d1", "session_id": "s1", "message_id": "m2"},
+                "user_state": {"stress_score": 82, "burnout_score": 88},
+                "sensor_data": {"battery_level": 80, "app_switches": 22, "notification_count": 2},
+            }
+            card = asyncio.run(orch.process(ctx))
+            self.assertIsNotNone(card)
+            b_res = asyncio.run(BurnoutAgent().run(ctx, {}, store, None))
+            self.assertTrue(b_res["model_used"])
+            self.assertEqual(b_res["model_score"], 88.0)
+            self.assertGreaterEqual(b_res["burnout_composite"], 60.0)
+            store.close()
+
 
 class VoiceSanitizationTests(unittest.TestCase):
     def test_sanitize_format_blocks_traversal(self):

@@ -26,26 +26,9 @@ import java.util.Calendar
 object LocalFallbackEngine {
 
     private const val TAG = "FRIDAY_FallbackEngine"
-    private const val MODEL_FILENAME = "phi3_mini_int4.onnx"
-    private const val DATA_FILENAME = "phi3_mini_int4.onnx.data"
 
-    fun isModelDownloaded(context: Context): Boolean {
-        val modelDir = File(context.filesDir, "models")
-        val modelFile = File(modelDir, MODEL_FILENAME)
-        val dataFile = File(modelDir, DATA_FILENAME)
-        return (modelFile.exists() && modelFile.length() > 50_000L) &&
-            (dataFile.exists() && dataFile.length() > 1_000_000L)
-    }
-
-    fun deleteModel(context: Context): Boolean {
-        val modelDir = File(context.filesDir, "models")
-        val modelFile = File(modelDir, MODEL_FILENAME)
-        val dataFile = File(modelDir, DATA_FILENAME)
-        var deleted = false
-        if (modelFile.exists()) deleted = modelFile.delete() || deleted
-        if (dataFile.exists()) deleted = dataFile.delete() || deleted
-        Log.i(TAG, "Cleaned up legacy local model files.")
-        return deleted
+    fun releaseEngine() {
+        com.friday.node.ml.BurnoutLoraEngine.release()
     }
 
     suspend fun processOfflineContext(
@@ -144,10 +127,6 @@ object LocalFallbackEngine {
             learning = assessment.learning,
             assessment = assessment
         )
-    }
-
-    fun releaseEngine() {
-        com.friday.node.ml.BurnoutLoraEngine.release()
     }
 }
 

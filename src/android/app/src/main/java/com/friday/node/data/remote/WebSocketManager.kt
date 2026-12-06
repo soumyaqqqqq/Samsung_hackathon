@@ -46,6 +46,8 @@ class WebSocketManager private constructor() {
     private var webSocket: WebSocket? = null
     private var reconnectJob: Job? = null
     @Volatile
+    private var reconnectAttempts = 0
+    @Volatile
     private var isConnected = false
     @Volatile
     private var serverUrl: String? = null
@@ -99,10 +101,12 @@ class WebSocketManager private constructor() {
     private fun attemptReconnection() {
         val url = serverUrl ?: return
         reconnectJob?.cancel()
+        val backoffMs = minOf(60_000L, 5_000L shl reconnectAttempts.coerceAtMost(4))
+        reconnectAttempts = (reconnectAttempts + 1).coerceAtMost(5)
         reconnectJob = wsScope.launch {
-            delay(5000)
+            delay(backoffMs)
             if (!isConnected && serverUrl == url && activeConnectionId == null) {
-                Log.i(TAG, "Attempting automatic reconnection...")
+                Log.i(TAG, "Attempting automatic reconnection (attempt=$reconnectAttempts)...")
                 connect(url)
             }
         }
@@ -117,8 +121,9 @@ class WebSocketManager private constructor() {
         })
     }
 
-    fun connect(url: String) {
-        if ((isConnected || activeConnectionId != null) && serverUrl == url) {
+    @Synchronized
+    fun connect(url: String, force: Boolean = false) {
+        if (!force && (isConnected || activeConnectionId != null) && serverUrl == url) {
             return
         }
 
@@ -129,10 +134,11 @@ class WebSocketManager private constructor() {
         this.activeConnectionId = connectionId
 
         Log.i(TAG, "Connecting to target hub: $url")
-        val (authTs, authSig) = CryptoUtils.signAuthHeaders(context)
+        val (authTs, authNonce, authSig) = CryptoUtils.signAuthHeadersWithNonce(context)
         val request = Request.Builder()
             .url(url)
             .header("X-Friday-Timestamp", authTs)
+            .header("X-Friday-Nonce", authNonce)
             .header("X-Friday-Signature", authSig)
             .build()
         val newWebSocket = client.newWebSocket(request, object : WebSocketListener() {
@@ -142,6 +148,7 @@ class WebSocketManager private constructor() {
                     return
                 }
                 Log.i(TAG, "WebSocket connection established.")
+                reconnectAttempts = 0
                 isConnected = true
                 this@WebSocketManager.webSocket = webSocket
                 broadcastConnChange(true)
@@ -196,6 +203,10 @@ class WebSocketManager private constructor() {
             val type = json.optString("type", "")
 
             if (type == "LAPTOP_STATUS") {
+                if (!CryptoUtils.verifyHubMessage(json, ctx)) {
+                    Log.w(TAG, "Ignoring unsigned or invalid LAPTOP_STATUS timestamp")
+                    return
+                }
                 val hubTs = json.optLong("timestamp", 0L)
                 if (hubTs > 0) CryptoUtils.updateHubClock(hubTs, System.currentTimeMillis())
                 if (!flushedThisConnection) {
@@ -214,7 +225,11 @@ class WebSocketManager private constructor() {
                 "ML_SAMPLES_ACK" -> {
                     val ids = json.optJSONArray("ids") ?: return
                     val list = List(ids.length()) { ids.getString(it) }
-                    if (list.isNotEmpty()) RoomDatabase.getInstance(ctx).mlRepository.markUploaded(list)
+                    if (list.isNotEmpty()) {
+                        wsScope.launch {
+                            RoomDatabase.getInstance(ctx).mlRepository.markUploaded(list)
+                        }
+                    }
                 }
 
                 "ML_RESET_ACK" -> prefs(ctx).edit().putBoolean(PREF_ML_RESET_PENDING, false).apply()
@@ -507,7 +522,7 @@ class WebSocketManager private constructor() {
                     }
                     val repo = RoomDatabase.getInstance(ctx).mlRepository
                     val spec = com.friday.node.ml.ModelSpec.default()
-                    val (w, b) = com.friday.node.ml.ModelStore.get(ctx).activeWeights()
+                    val (modelVersion, w, b) = com.friday.node.ml.ModelStore.get(ctx).activeSnapshot()
                     val samples = JSONArray()
                     repo.unuploaded(200).forEach { s ->
                         samples.put(JSONObject().apply {
@@ -521,7 +536,7 @@ class WebSocketManager private constructor() {
                         put("device_id", deviceId(ctx))
                         put("spec_version", spec.specVersion)
                         put("current_model", JSONObject().apply {
-                            put("version", repo.activeModel()?.version ?: "default")
+                            put("version", modelVersion)
                             put("weights", JSONArray(w.toList())); put("bias", b)
                         })
                         put("samples", samples)

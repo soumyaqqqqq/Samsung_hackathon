@@ -47,6 +47,7 @@ interface MlRepository {
     fun previousModel(): MlModel?
     fun clearModels()
     fun clearSamples()
+    fun deactivateIncompatibleModels(specVersion: Int) {}
 
     companion object {
         const val LABEL_WINDOW_MS = 15 * 60 * 1000L
@@ -78,7 +79,9 @@ class SqliteMlRepository(private val db: () -> SQLiteDatabase) : MlRepository {
         return MlSample(
             getString(0), getLong(1), DoubleArray(f.length()) { f.getDouble(it) },
             BooleanArray(m.length()) { m.getBoolean(it) }, getDouble(4),
-            if (isNull(5)) null else getInt(5), getString(6), getInt(7) == 1
+            if (isNull(5)) null else getInt(5),
+            if (isNull(6)) null else getString(6),
+            getInt(7) == 1
         )
     }
 
@@ -179,5 +182,16 @@ class SqliteMlRepository(private val db: () -> SQLiteDatabase) : MlRepository {
     override fun clearModels() { db().delete("ml_models", null, null) }
 
     @Synchronized
-    override fun clearSamples() { db().delete("ml_samples", null, null) }
+    override fun clearSamples() {
+        db().delete("ml_samples", null, null)
+        lastLabel = null
+    }
+
+    @Synchronized
+    override fun deactivateIncompatibleModels(specVersion: Int) {
+        db().execSQL(
+            "UPDATE ml_models SET active = ${MlRepository.INACTIVE} WHERE spec_version != ?",
+            arrayOf(specVersion.toString())
+        )
+    }
 }

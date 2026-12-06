@@ -77,17 +77,22 @@ data class ModelSpec(
             val mlpObj = o.optJSONObject("mlp")
             val mlp = mlpObj?.let { m ->
                 val hd = m.getJSONArray("hidden_dims")
+                val inputDim = m.getInt("input_dim")
+                val h1 = hd.getInt(0)
+                val h2 = hd.getInt(1)
+                val rank = m.getInt("lora_rank")
+                require(inputDim > 0 && h1 > 0 && h2 > 0 && rank > 0) { "Invalid MLP/LoRA dimensions" }
                 MlpSpec(
-                    inputDim = m.getInt("input_dim"),
-                    hidden1 = hd.getInt(0),
-                    hidden2 = hd.getInt(1),
-                    loraRank = m.getInt("lora_rank"),
+                    inputDim = inputDim,
+                    hidden1 = h1,
+                    hidden2 = h2,
+                    loraRank = rank,
                     loraAlpha = m.getDouble("lora_alpha"),
-                    baseW1 = doubles(m.getJSONArray("base_w1")),
-                    baseB1 = doubles(m.getJSONArray("base_b1")),
-                    baseW2 = doubles(m.getJSONArray("base_w2")),
-                    baseB2 = doubles(m.getJSONArray("base_b2")),
-                    baseW3 = doubles(m.getJSONArray("base_w3")),
+                    baseW1 = doubles(m.getJSONArray("base_w1")).also { require(it.size == h1 * inputDim) },
+                    baseB1 = doubles(m.getJSONArray("base_b1")).also { require(it.size == h1) },
+                    baseW2 = doubles(m.getJSONArray("base_w2")).also { require(it.size == h2 * h1) },
+                    baseB2 = doubles(m.getJSONArray("base_b2")).also { require(it.size == h2) },
+                    baseW3 = doubles(m.getJSONArray("base_w3")).also { require(it.size == h2) },
                     baseB3 = m.getDouble("base_b3")
                 )
             }

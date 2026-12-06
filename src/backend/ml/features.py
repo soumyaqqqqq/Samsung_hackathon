@@ -86,52 +86,47 @@ def adapter_param_count(spec) -> int:
     return (r * d_in + h1 * r) + (r * h1 + h2 * r) + h2
 
 
-def _effective_mlp_weights(adapter, spec):
-    """Compose frozen base MLP matrices with rank-r LoRA delta W_eff = W_base + (alpha/r) * (B @ A)."""
+def mlp_forward(x, adapter, bias, spec) -> tuple[list[float], list[float], float]:
+    """Forward pass through the 2-hidden-layer tanh MLP with rank-r LoRA adapters; returns (h1, h2, p)."""
     mlp = spec["mlp"]
     d_in = int(mlp["input_dim"])
-    h1, h2 = int(mlp["hidden_dims"][0]), int(mlp["hidden_dims"][1])
+    h1_dim, h2_dim = int(mlp["hidden_dims"][0]), int(mlp["hidden_dims"][1])
     r = int(mlp["lora_rank"])
     scale = float(mlp["lora_alpha"]) / r
 
-    n_a1 = r * d_in
-    n_b1 = h1 * r
-    n_a2 = r * h1
-    n_b2 = h2 * r
+    n_a1, n_b1 = r * d_in, h1_dim * r
+    n_a2, n_b2 = r * h1_dim, h2_dim * r
     off = 0
     a1 = adapter[off:off + n_a1]; off += n_a1
     b1 = adapter[off:off + n_b1]; off += n_b1
     a2 = adapter[off:off + n_a2]; off += n_a2
     b2 = adapter[off:off + n_b2]; off += n_b2
-    dw3 = adapter[off:off + h2]
+    dw3 = adapter[off:off + h2_dim]
 
-    base_w1 = mlp["base_w1"]
-    w1 = [
-        base_w1[i * d_in + j] + scale * sum(b1[i * r + k] * a1[k * d_in + j] for k in range(r))
-        for i in range(h1) for j in range(d_in)
-    ]
-    base_w2 = mlp["base_w2"]
-    w2 = [
-        base_w2[i * h1 + j] + scale * sum(b2[i * r + k] * a2[k * h1 + j] for k in range(r))
-        for i in range(h2) for j in range(h1)
-    ]
-    base_w3 = mlp["base_w3"]
-    w3 = [base_w3[i] + dw3[i] for i in range(h2)]
-    return w1, mlp["base_b1"], w2, mlp["base_b2"], w3, float(mlp["base_b3"]), d_in, h1, h2
-
-
-def mlp_forward(x, adapter, bias, spec) -> tuple[list[float], list[float], float]:
-    """Forward pass through the 2-hidden-layer tanh MLP with LoRA adapters; returns (h1, h2, p)."""
-    w1, b1, w2, b2, w3, b3, d_in, h1_dim, h2_dim = _effective_mlp_weights(adapter, spec)
+    base_w1, base_b1 = mlp["base_w1"], mlp["base_b1"]
+    u1 = [sum(a1[k * d_in + j] * x[j] for j in range(d_in)) for k in range(r)]
     h1 = [
-        math.tanh(b1[i] + sum(w1[i * d_in + j] * x[j] for j in range(d_in)))
+        math.tanh(
+            base_b1[i]
+            + sum(base_w1[i * d_in + j] * x[j] for j in range(d_in))
+            + scale * sum(b1[i * r + k] * u1[k] for k in range(r))
+        )
         for i in range(h1_dim)
     ]
+
+    base_w2, base_b2 = mlp["base_w2"], mlp["base_b2"]
+    u2 = [sum(a2[k * h1_dim + j] * h1[j] for j in range(h1_dim)) for k in range(r)]
     h2 = [
-        math.tanh(b2[i] + sum(w2[i * h1_dim + j] * h1[j] for j in range(h1_dim)))
+        math.tanh(
+            base_b2[i]
+            + sum(base_w2[i * h1_dim + j] * h1[j] for j in range(h1_dim))
+            + scale * sum(b2[i * r + k] * u2[k] for k in range(r))
+        )
         for i in range(h2_dim)
     ]
-    z = (b3 + float(bias)) + sum(w3[i] * h2[i] for i in range(h2_dim))
+
+    base_w3 = mlp["base_w3"]
+    z = (float(mlp["base_b3"]) + float(bias)) + sum((base_w3[i] + dw3[i]) * h2[i] for i in range(h2_dim))
     z = _clamp(z, -60.0, 60.0)
     return h1, h2, 1.0 / (1.0 + math.exp(-z))
 

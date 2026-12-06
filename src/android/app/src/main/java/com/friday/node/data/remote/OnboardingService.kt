@@ -68,11 +68,12 @@ class OnboardingService(
                 
                 val mediaType = "application/json; charset=utf-8".toMediaType()
                 val body = payload.toString().toRequestBody(mediaType)
-                val (authTs, authSig) = CryptoUtils.signAuthHeaders(context)
+                val (authTs, authNonce, authSig) = CryptoUtils.signAuthHeadersWithNonce(context)
                 val request = Request.Builder()
                     .url(targetUrl)
                     .header("ngrok-skip-browser-warning", "true")
                     .header("X-Friday-Timestamp", authTs)
+                    .header("X-Friday-Nonce", authNonce)
                     .header("X-Friday-Signature", authSig)
                     .post(body)
                     .build()

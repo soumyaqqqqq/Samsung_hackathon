@@ -13,7 +13,7 @@ object OnlineTrainer {
             val nw = DoubleArray(w.size) { i ->
                 (w[i] - spec.lr * (g * x[i] + spec.l2 * (w[i] - d[i]))).coerceIn(d[i] - spec.clip, d[i] + spec.clip)
             }
-            return nw to (b - spec.lr * g)
+            return nw to (b - spec.lr * g).coerceIn(-spec.clip, spec.clip)
         }
 
         val dIn = m.inputDim

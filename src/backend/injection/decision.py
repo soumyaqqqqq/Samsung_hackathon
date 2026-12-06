@@ -50,8 +50,8 @@ def _compute_action_quality(
         "LLM_GENERATED",
         "MEMORY_PROMPT",
     }
-    if response_type in stress_types and stress_score >= 60:
-        stress_bonus = (stress_score - 60) * 0.3
+    if response_type in stress_types and stress_score >= 65:
+        stress_bonus = (stress_score - 65) * 0.35
     elif (
         response_type in {"SUGGEST_FOCUS", "DEADLINE_APPROACHING", "DEADLINE_URGENT"}
         and has_active_task
@@ -306,7 +306,7 @@ class DecisionAgent:
                 )
 
         # 8. LLM-generated empathetic response (only when stressed and voice is idle)
-        is_stressed = stress_score >= 60 or emotion_label in {
+        is_stressed = stress_score >= 65 or emotion_label in {
             "high",
             "crisis",
             "stressed",

@@ -502,8 +502,8 @@ fun MindTab(
         appSwitches > 8 -> "Frequent app switching detected. Try to isolate your environment to stay in deep focus."
         else -> "Focus metrics look solid today. Your typing cadence is consistent and app switching is minimal."
     }
-    val burnoutScore = remember(stress, burnoutScoreOverride) {
-        burnoutScoreOverride?.toFloat() ?: if (stress == 0) 10f else (stress * 0.7f).coerceIn(10f, 100f)
+    val burnoutScore = remember(burnoutScoreOverride) {
+        burnoutScoreOverride?.toFloat() ?: 0f
     }
     val fatigueScore = remember(stress, appSwitches, typingCadenceMs) {
         if (stress == 0) 15f else (appSwitches * 6f + typingCadenceMs / 25f).coerceIn(10f, 100f)
@@ -622,20 +622,15 @@ fun MindTab(
             }
         }
 
-        // Burnout agent
+        // Burnout agent (scored locally by RoBERTa-Burnout-LoRA INT8; stress model uses MLP+LoRA separately)
         val bTitle = when {
             burnoutScoreOverride != null -> "Burnout: ${burnoutScoreOverride}% (${burnoutModelSource})"
-            stress == 0 -> "Risk: Stable (${burnoutModelSource})"
-            burnoutScore >= 60 -> "Risk: High (${burnoutModelSource})"
-            burnoutScore >= 35 -> "Risk: Moderate (${burnoutModelSource})"
-            else -> "Risk: Low (${burnoutModelSource})"
+            else -> "Burnout: Awaiting Alert"
         }
         val bDesc = when {
             burnoutScoreOverride != null && burnoutScoreOverride >= 65 -> "RoBERTa-LoRA detected elevated burnout language/telemetry on-device. Prioritize rest cycles."
             burnoutScoreOverride != null -> "Scored locally by quantized RoBERTa-Burnout-LoRA without sending notification text off-device."
-            stress == 0 -> "No active stress patterns detected. Tracking balance via on-device MLP-LoRA."
-            burnoutScore >= 60 -> "High continuous stress. Prioritize rest cycles immediately."
-            else -> "Normal sleep cycles, consistent output, and language neutrality."
+            else -> "Waiting for a non-sensitive notification to run on-device RoBERTa-Burnout-LoRA scoring. Real-time stress is scored independently by MLP-LoRA."
         }
         Card(shape = RoundedCornerShape(24.dp), colors = CardDefaults.cardColors(containerColor = ColorBlockPink), modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -1101,7 +1096,7 @@ fun SettingsTab(
             }
         }
 
-        // On-Device Rule Engine & Legacy Model Cleanup
+        // On-Device Neural Engine & LoRA Models
         Card(
             shape = RoundedCornerShape(24.dp),
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -1109,9 +1104,9 @@ fun SettingsTab(
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(modifier = Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                Text("ON-DEVICE INTELLIGENCE", fontSize = 11.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text("On-Device Model & Personal Baseline Active", fontSize = 20.sp, fontWeight = FontWeight.Black, color = MaterialTheme.colorScheme.onSurface)
-                Text("Scores stress on the phone from your personal baseline and learns from your check-ins. The hub refines it when connected.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("ON-DEVICE NEURAL ENGINE & LORA", fontSize = 11.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("MLP-LoRA & RoBERTa Burnout", fontSize = 20.sp, fontWeight = FontWeight.Black, color = MaterialTheme.colorScheme.onSurface)
+                Text("On-device 3-layer MLP with live rank-4 LoRA adapters scores stress locally. Quantized RoBERTa-Burnout-LoRA ONNX scores notification risk when synced.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 var confirmReset by remember { mutableStateOf(false) }
                 OutlinedButton(onClick = { confirmReset = true }, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
                     Text("Reset model", fontWeight = FontWeight.Bold)
@@ -1120,19 +1115,32 @@ fun SettingsTab(
                     AlertDialog(
                         onDismissRequest = { confirmReset = false },
                         title = { Text("Reset model?") },
-                        text = { Text("FRIDAY forgets what it learned from your check-ins and goes back to the default model.") },
+                        text = { Text("FRIDAY forgets what it learned from your check-ins and restores default LoRA adapters.") },
                         confirmButton = { TextButton(onClick = { confirmReset = false; onResetModel() }) { Text("Reset") } },
                         dismissButton = { TextButton(onClick = { confirmReset = false }) { Text("Cancel") } }
                     )
                 }
                 if (isModelDownloaded) {
+                    val modelMb = remember(isModelDownloaded) { com.friday.node.ml.BurnoutLoraEngine.modelSizeMb(context) }
                     Button(
                         onClick = onDeleteModel,
                         colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("Delete Legacy Phi-3 Files (2.3 GB)", color = MaterialTheme.colorScheme.onError, fontWeight = FontWeight.Bold)
+                        Text(
+                            if (modelMb > 0L) "Delete RoBERTa-LoRA ONNX ($modelMb MB)" else "Delete RoBERTa-LoRA ONNX",
+                            color = MaterialTheme.colorScheme.onError,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = onDownloadModel,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Sync RoBERTa-LoRA ONNX from Hub", fontWeight = FontWeight.Bold)
                     }
                 }
             }
@@ -1143,7 +1151,7 @@ fun SettingsTab(
             Column(modifier = Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 Column {
                     Text(stringResource(R.string.title_devices), fontSize = 32.sp, fontWeight = FontWeight.Black, color = Color.White)
-                    Text("Synced 2m ago", fontSize = 10.sp, fontFamily = FontFamily.Monospace, color = Color.White.copy(alpha = 0.4f), fontWeight = FontWeight.Bold)
+                    Text("LOCAL SESSION REGISTRY", fontSize = 10.sp, fontFamily = FontFamily.Monospace, color = Color.White.copy(alpha = 0.5f), fontWeight = FontWeight.Bold)
                 }
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     if (localDevices.isEmpty()) {
@@ -1237,32 +1245,34 @@ fun SettingsTab(
             }
         }
 
-        // Sandbox Developer Tools Card
-        Card(
-            shape = RoundedCornerShape(24.dp),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.1f)),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(modifier = Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                Text("SANDBOX / DEVELOPER TOOLS", fontSize = 11.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text("Live Demo Staging Tools", fontSize = 20.sp, fontWeight = FontWeight.Black, color = MaterialTheme.colorScheme.onSurface)
-                Button(
-                    onClick = onSimulateDrop,
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD6FF3D)),
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, Color.Black),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text("Test Local Engine", color = Color.Black, fontWeight = FontWeight.Bold)
-                }
-                Button(
-                    onClick = onSimulateReconnect,
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.onSurface),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text("Reconnect Hub", color = MaterialTheme.colorScheme.surface, fontWeight = FontWeight.Bold)
+        // Sandbox Developer Tools Card (Debug builds only)
+        if (isDebuggableApp(context)) {
+            Card(
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.1f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                    Text("SANDBOX / DEVELOPER TOOLS", fontSize = 11.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("Live Demo Staging Tools", fontSize = 20.sp, fontWeight = FontWeight.Black, color = MaterialTheme.colorScheme.onSurface)
+                    Button(
+                        onClick = onSimulateDrop,
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD6FF3D)),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, Color.Black),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Test Local Engine", color = Color.Black, fontWeight = FontWeight.Bold)
+                    }
+                    Button(
+                        onClick = onSimulateReconnect,
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.onSurface),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Reconnect Hub", color = MaterialTheme.colorScheme.surface, fontWeight = FontWeight.Bold)
+                    }
                 }
             }
         }
