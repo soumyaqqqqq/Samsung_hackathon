@@ -34,7 +34,72 @@ Real-time behavioral scoring pairs an on-device Android statistical Welford base
 
 ## Architecture
 
-FRIDAY runs on the user's own hardware (Android device + local Wi-Fi/loopback Compute Hub + Chrome Extension).
+FRIDAY runs on the user's own hardware (Android device + local Wi-Fi/loopback Compute Hub + Chrome Extension). See [docs/architecture/project_architecture.md](./docs/architecture/project_architecture.md) for detailed sequence diagrams and security boundaries.
+
+```mermaid
+flowchart LR
+    subgraph PHONE["Android Node (com.friday.node)"]
+        direction TB
+        UI["MainActivity + MainScreens<br/>Compose UI & Settings"]
+        FGS["FRIDAYForegroundService<br/>30/60/120s context loop"]
+        SENS["NotificationListener · AccessibilityService<br/>Privacy Guard & HealthKitManager"]
+        COB["ContextObjectBuilder"]
+        LFE["LocalFallbackEngine<br/>Welford baselines -> 14 features"]
+        MLA["On-Device ML: StressModel + OnlineTrainer<br/>14->16->8->1 MLP + Rank-4 LoRA"]
+        BRN["BurnoutLoraEngine (ONNX Runtime)<br/>RoBERTa-LoRA INT8"]
+        CD["CrisisDetector"]
+        CRY["CryptoUtils<br/>AES-256-GCM · HMAC-SHA256"]
+        ROOM[("RoomDatabase + SharedPreferences<br/>Offline queue & ml_samples/models")]
+        WSM["WebSocketManager + VoiceAssistant<br/>OkHttp + MediaRecorder"]
+        DM["DiscoveryManager<br/>mDNS _friday-hub._tcp"]
+    end
+
+    SPEC[/"friday_model_spec.json<br/>features · bands · base MLP + LoRA"/]
+
+    subgraph HUB["Local Compute Hub (FastAPI 0.0.0.0:8000)"]
+        direction TB
+        GATE{"Auth Gate<br/>Host · Origin · HMAC · default-secret check"}
+        MAIN["main.py<br/>HTTP/WS routes · ConnectionManager"]
+        ORC["Orchestrator<br/>Emotion · Memory · Context · Task<br/>Wellbeing · Burnout · Decision"]
+        MLH["ml/ features · train · store<br/>NumPy LoRA backprop + ONNX hub sync"]
+        CRS["crisis.py"]
+        SQL[("SQLiteStore<br/>Fernet-encrypted · WAL")]
+        CHR[("ChromaStore<br/>Semantic memory")]
+        ZC["zeroconf"]
+    end
+
+    subgraph EXT["Chrome MV3 Extension (src/laptop)"]
+        direction TB
+        BG["background.js<br/>alarms keepalive · WS"]
+        CS["content.js<br/>Shadow DOM · Focus Shield"]
+    end
+
+    subgraph LOCAL["Local Runtimes"]
+        OLL["Ollama<br/>llama3.1:8b / phi3:mini"]
+        WHI["whisper.cpp + ffmpeg"]
+    end
+
+    SENS --> FGS
+    UI --> WSM
+    FGS --> COB --> CRY --> WSM
+    FGS --> LFE --> CD
+    LFE --> MLA --> ROOM
+    FGS --> BRN
+    SPEC -. "bundled" .-> MLA
+    SPEC -. "loaded" .-> MLH
+    WSM <--> ROOM
+    ZC -. "mDNS advert" .-> DM
+    DM -- "ws://ip:port" --> WSM
+
+    WSM == "WS /ws/android (HMAC)<br/>ContextObject · ML_SAMPLES_SYNC · ML_RESET<br/>MODEL_UPDATE · FRIDAY_CARD" ==> GATE
+    WSM == "WS /ws/voice (X-Friday-Signature)" ==> GATE
+    BG == "WS /ws/laptop (Origin pinned)" ==> GATE
+
+    GATE --> MAIN
+    BG <--> CS
+    MAIN --> ORC & MLH & SQL & CHR & CRS & OLL & WHI
+    ORC --> SQL & CHR & OLL
+```
 
 ### Layer 1 — Signal capture & Privacy Guard (Android)
 - **Privacy Sanitizer (`FRIDAYNotificationListener`)**: Banking/authenticator/medical packages are suppressed locally (`[Private Notification]`); OTPs and verification pins are redacted; raw notification body text stays on-device while only metadata is streamed.
