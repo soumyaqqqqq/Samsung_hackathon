@@ -1,0 +1,675 @@
+# Local-First On-Device ML Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Build these four things:
+1. The Android app computes stress score, band and a real confidence fully offline with a small on-device logistic model, and learns from user check-ins.
+2. When the hub is reachable, the phone uploads samples and labels.
+3. The hub returns its score using the same model.
+4. The hub retrains the weights in Python, and the phone adopts them only if they are not worse.
+
+**Architecture:**
+- One versioned JSON spec (`src/shared/friday_model_spec.json`) defines the features, bands, flow guardrail, confidence and training constants. Kotlin (`com.friday.node.ml`) and Python (`src/backend/ml`) both implement it.
+- A shared parity fixture proves both implementations give the same answers.
+- `LocalFallbackEngine` keeps its public API and delegates to the new model.
+- New WebSocket messages are additive on the existing HMAC-checked `/ws/android` loop.
+
+**Tech Stack:**
+- Kotlin (plain JVM unit tests with `org.json:json:20240303` for tests only; that jar is already in the Gradle cache).
+- Android `SQLiteOpenHelper`.
+- Python 3.12, FastAPI, numpy (already installed via chromadb), `unittest`.
+
+**Spec:** `docs/superpowers/specs/2026-12-05-local-first-ml-design.md`. Read it before starting any task.
+
+## Global Constraints
+
+- **Don't break anything that works today.** Every existing message type, endpoint, screen and test must keep working. In particular:
+  - `AuditFixesTest` must pass unchanged. Its FLOW_STATE case (10 switches, 220 ms, 1 notif, GitHub, DEVELOPMENT) and its ELEVATED_STRESS case (15 switches, 700 ms, 5 notifs, 300 s → `ELEVATED_STRESS`, score ≥ 50) must keep their results.
+  - `test_audit_fixes.py` must also pass.
+- **No new runtime ML library.** APK growth must stay at or below about 100 KB. The hub adds no new dependency; use numpy only.
+- **Bands:** `score ≥ 75` → CRITICAL, `≥ 65` → FOCUS_SHIELD, `≥ 50` → ELEVATED, otherwise STABLE. Always use `>=`.
+- **Flow guardrail:** when flow fires, `score = min(score × 0.45, 40)`. Status is `FLOW_STATE` when flow fires and switches > 3.
+  - Flow fires when the app is work (category DEVELOPMENT / PRODUCTIVITY / RESEARCH_EDUCATION, or the app name contains `github`, `termux`, `android.studio`, `code`, `docs` or `notion`, case-insensitive) **and** notifications ≤ 5.
+- **Confidence:** `round(100 · D · C · (0.5 + 0.5·M))`.
+  - `D = min(1, minSamples/30)`
+  - `C` = fraction of features present
+  - `M = |2p − 1|`
+  - Show "Learning…" while `minSamples < 5`.
+- **Training constants:**
+  - Learning and regularisation: `lr 0.05`, `L2 λ 0.01` toward the default weights, each weight clipped to `default ± 3`.
+  - Retrain trigger: at least 20 labels, of which at least 5 are new.
+  - Hold-out: the last 20 % by time.
+  - Accept a hub update only when at least 5 evaluation samples exist and `candidate_logloss ≤ current_logloss`.
+- **Labels:** come only from the check-in, at most one per 15 minutes. Card feedback is never a label.
+- **Hub score display:** fresh for 2 minutes, labelled "Hub"; otherwise "On-device".
+- **Retention:** unlabelled samples for 7 days; labelled samples up to 5,000 rows, oldest first.
+- **Uploads:** `ML_SAMPLES_SYNC` batches of 200 or fewer.
+- **Day-one fit:** the fitted defaults must be within a mean absolute difference of 8 points of the old rules on the grid, measured after the guardrail.
+- **Test commands:**
+  - Backend: `src/.venv/bin/python -m unittest discover -s src/backend/test`
+  - Android: `cd src/android && ./gradlew --offline :app:testDebugUnitTest`
+  - Extension: `node --check src/laptop/content.js`
+
+## Review Focus
+
+Each item below is pinned by a test in the task named.
+
+1. **Fresh install, no baselines and no labels:** the score must match today's rules closely (the two `AuditFixesTest` cases). Tested in Task 4.
+2. **Hub down mid-sync:** samples not ACKed must be re-sent, and the hub must not create duplicates. Tested in Task 8 (idempotent insert) and Task 9 (only ACKed IDs are marked uploaded).
+3. **Spec version mismatch:** a `MODEL_UPDATE` with a different `spec_version` must be rejected, and the phone must keep its model. Tested in Task 11.
+4. **NaN or absurd inputs:** cadence 0, negative screen time, or a baseline std of 0 must not produce NaN or a score outside 0–100. Tested in Task 3 (a parity case for each).
+5. **An old hub that ignores the new messages:** the phone stays on its own score and nothing errors. Tested in Task 9 (no `STRESS_ASSESSMENT` received → source stays `device`).
+
+---
+
+## File Structure
+
+```
+src/shared/
+  friday_model_spec.json          # single source of truth (Tasks 1-2)
+  ml_parity_cases.json            # inputs → expected outputs, generated by Python (Task 2)
+src/backend/ml/
+  __init__.py
+  spec.py                         # load spec
+  features.py                     # featurize, score, band, flow guardrail, confidence
+  legacy_rules.py                 # Python port of today's LocalFallbackEngine rules (fit target)
+  fit_defaults.py                 # fits default weights → writes spec; writes parity cases
+  train.py                        # hub retraining (numpy)
+  store.py                        # hub SQLite ml_samples/ml_models helpers
+src/backend/test/test_ml.py       # all new Python tests
+src/android/app/src/main/java/com/friday/node/ml/
+  ModelSpec.kt                    # parse spec JSON
+  FeatureExtractor.kt             # FeatureInput → FeatureVector
+  StressModel.kt                  # score/band/guardrail
+  ConfidenceCalculator.kt
+  OnlineTrainer.kt                # SGD step
+  ModelStore.kt                   # active model, accept/reject, reset (depends on MlRepository)
+  MlRepository.kt                 # interface + SQLite implementation
+src/android/app/src/test/java/com/friday/node/ml/   # new JVM tests
+```
+
+Modified files:
+- `LocalFallbackEngine.kt`: delegates to the new model.
+- `RoomDatabase.kt`: v4 tables.
+- `ContextObjectBuilder.kt`: sends features with each context.
+- `FRIDAYForegroundService.kt`: writes a sample when a window closes.
+- `MainActivity.kt` and `MainScreens.kt`: confidence, check-in, source label, reset.
+- `WebSocketManager.kt`: sync, assessment and update messages.
+- `main.py`: handlers.
+- `sqlite_store.py`: wipe.
+- `content.js`: threshold constant.
+- `app/build.gradle.kts`: assets directory and the test dependency.
+
+---
+
+## Phase 1: Real model and confidence on the phone (behaviour about the same as today)
+
+### Task 1: Shared spec and Python reference model
+
+**Files:**
+- Create: `src/shared/friday_model_spec.json`, `src/backend/ml/__init__.py`, `src/backend/ml/spec.py`, `src/backend/ml/features.py`
+- Test: `src/backend/test/test_ml.py`
+
+**Interfaces:**
+- Produces:
+  - `load_spec(path: str | None = None) -> dict`. The default path is `<repo>/src/shared/friday_model_spec.json`, resolved from `__file__`.
+  - `FeatureInput`: a dataclass with these fields:
+    - `app_switches: int`
+    - `notifications: int`
+    - `typing_cadence_ms: int`
+    - `screen_on_sec: int`
+    - `hour: int`
+    - `focused_app: str | None`
+    - `domain_category: str | None`
+    - `baselines: dict[str, tuple[float, float, int]]`. Each entry is `metric → (mean, std, count)`. Metric names are `metric_app_switches`, `metric_notifications` and `metric_typing_cadence`, the existing Room names.
+  - `featurize(inp: FeatureInput, spec) -> tuple[list[float], list[bool]]`. Returns the values and a present-mask, in `spec["features"]` order.
+  - `predict_p(x: list[float], weights: list[float], bias: float) -> float`.
+  - `assess(inp, spec, weights=None, bias=None) -> dict`. Returns `{p, score, band, status, flow, confidence, learning, features, present}`. When `weights` is `None`, it uses `spec["defaults"]`.
+  - `band_for(score: int, spec) -> str`. Returns one of `STABLE`, `ELEVATED`, `FOCUS_SHIELD`, `CRITICAL`.
+
+- [ ] **Step 1: Create the spec**
+
+Create `src/shared/friday_model_spec.json` with these keys:
+- `spec_version: 1`
+- `features`, in this exact order: `z_app_switches, z_notifications, z_typing_cadence, raw_switches, raw_notifs, typing_fast, typing_slow, screen_on_norm, screen_long, hour_sin, hour_cos, cat_work, cat_social, cat_media`
+- `z_clip: 4.0`
+- `baseline_min_samples: 5`
+- `bands: {elevated: 50, focus_shield: 65, critical: 75}`
+- `flow: {multiplier: 0.45, cap: 40, max_notifications: 5, status_min_switches: 3, work_categories: ["DEVELOPMENT","PRODUCTIVITY","RESEARCH_EDUCATION"], work_app_substrings: ["github","termux","android.studio","code","docs","notion"]}`
+- `categories: {social: ["COMMUNICATION"], media: ["MEDIA_STREAMING"]}`
+- `confidence: {full_data_samples: 30, learning_below_samples: 5}`
+- `training: {lr: 0.05, l2: 0.01, clip: 3.0, min_labels: 20, min_new_labels: 5, holdout_fraction: 0.2, min_accept_samples: 5, label_interval_min: 15}`
+- `defaults: {weights: [0×14], bias: 0}`. These are placeholders until Task 2 fills them.
+
+- [ ] **Step 2: Write failing tests**
+
+Add these tests in `test_ml.py`, class `FeatureTests`:
+- `test_feature_order_matches_spec`: `len(featurize(...)[0]) == 14`.
+- `test_z_features_missing_without_baseline`: with empty `baselines`, `present[0:3] == [False]*3` and `x[0:3] == [0,0,0]`.
+- `test_z_clip`: mean 5, std 1, count 30, 50 switches gives `x[0] == 4.0`.
+- `test_raw_features`: 30 switches, 20 notifs, 100 ms, 7200 s gives `raw_switches == 1.0`, `raw_notifs == 1.0`, `typing_fast == 1`, `typing_slow == 0`, `screen_on_norm == 1.0`, `screen_long == 0.5`.
+- `test_categories`: `"DEVELOPMENT"` gives `cat_work = 1`; `"COMMUNICATION"` gives `cat_social = 1`; `None` with app `"com.github.android"` gives `cat_work = 1`.
+- `test_bands`: `band_for(74) == "FOCUS_SHIELD"`, `band_for(75) == "CRITICAL"`, `band_for(49) == "STABLE"`, `band_for(50) == "ELEVATED"`.
+- `test_flow_guardrail`: DEVELOPMENT, 1 notif, high raw inputs gives `score ≤ 40` and `flow is True`; with 10 switches the status is `"FLOW_STATE"`.
+- `test_confidence_learning`: all baseline counts 3 gives `learning is True`; all counts 30, all features present and `p = 0.9` gives confidence `round(100 · 1 · C · (0.5 + 0.5·0.8))`.
+- `test_no_nan`: cadence 0, screen −5, baseline std 0 gives a finite score in `[0, 100]`.
+
+- [ ] **Step 3: Run**
+
+Run `src/.venv/bin/python -m unittest src.backend.test.test_ml -v` from the repo root, or use `discover`. **Expected:** FAIL (ImportError).
+
+- [ ] **Step 4: Implement `spec.py` and `features.py`**
+
+Compute features exactly as follows:
+
+| Feature | Rule |
+|---|---|
+| `z_*` | Present only if count ≥ 5 and std > 1e-4. Value is `clip((v − mean)/std, ±z_clip)`. For cadence, present only when `typing_cadence_ms > 0` |
+| `raw_switches` | `min(s/15, 1)` |
+| `raw_notifs` | `min(n/10, 1)` |
+| `typing_fast` | 1 if 10 ≤ cadence ≤ 180, else 0 |
+| `typing_slow` | 1 if cadence > 600, else 0 |
+| `screen_on_norm` | `clamp(sec/1800, 0, 1)` |
+| `screen_long` | `clamp((sec − 5400)/3600, 0, 1)` |
+| `hour_sin`, `hour_cos` | `sin` and `cos` of `2π·hour/24` |
+| categories | From `domain_category`; app substrings count as work |
+
+Scoring:
+- `score = clamp(round(100·p), 0, 100)`, then apply the flow guardrail.
+- Status: `FLOW_STATE` if flow fires and switches > 3; otherwise `CRITICAL_OVERLOAD` / `ELEVATED_STRESS` / `STABLE` from the bands. These are the exact strings `LocalFallbackEngine` uses today.
+- `minSamples` = the minimum count over the three metrics, with 0 when a metric is missing.
+
+- [ ] **Step 5: Run**
+
+Same command. **Expected:** PASS.
+
+- [ ] **Step 6: Commit**
+
+`git add src/shared src/backend/ml src/backend/test/test_ml.py && git commit -m "feat(ml): shared model spec and Python reference model"`
+
+### Task 2: Fit day-one defaults to today's rules and generate the parity fixture
+
+**Files:**
+- Create: `src/backend/ml/legacy_rules.py`, `src/backend/ml/fit_defaults.py`, `src/shared/ml_parity_cases.json`
+- Modify: `src/shared/friday_model_spec.json` (the `defaults` key)
+- Test: `src/backend/test/test_ml.py`
+
+**Interfaces:**
+- Consumes: Task 1's `featurize`, `assess`, `load_spec`.
+- Produces:
+  - `legacy_score(inp: FeatureInput) -> int`. A line-for-line port of `LocalFallbackEngine.evaluateOfflineContext`: base 30; the z-score and raw-count branches; cadence; screen time; the flow guardrail; clamp. Use `LocalFallbackEngine.kt:107-168` as it stands today as the reference.
+  - `grid() -> list[FeatureInput]`.
+  - `fit(spec) -> (weights, bias)`.
+  - CLI: `python -m ml.fit_defaults` (run from `src/backend`) rewrites `defaults` in the spec and writes `ml_parity_cases.json`.
+  - Parity case format: a JSON list of objects of the form `{"input": {FeatureInput fields…}, "expected": {"features":[…],"present":[…],"p":…,"score":…,"band":…,"status":…,"confidence":…,"learning":…}}`.
+
+- [ ] **Step 1: Write failing tests**
+
+- `test_legacy_matches_audit_cases`:
+  - `legacy_score(15 sw, 700 ms, 5 n, 300 s, no category)` must be ≥ 50.
+  - The FLOW case (10, 220, 1, `com.github.android`, DEVELOPMENT) must be ≤ 40.
+- `test_defaults_close_to_legacy`: the mean of `|assess(i).score − legacy_score(i)|` over `grid()` must be ≤ 8.
+- `test_parity_fixture_matches_python`: for every case in `ml_parity_cases.json`, `assess(input)` must equal `expected`, with floats compared to within 1e-6.
+
+- [ ] **Step 2: Run.** **Expected:** FAIL.
+
+- [ ] **Step 3: Implement**
+
+**The grid** is the Cartesian product of:
+- switches `{0,3,6,10,15,25}`
+- notifs `{0,2,5,8,15}`
+- cadence `{0,100,250,700}`
+- screen `{300,3600,7200}`
+- category `{None, DEVELOPMENT, COMMUNICATION}`
+- baselines: either empty, or `(mean 6, std 3, n 30)` for switches, `(3, 2, 30)` for notifs and `(250, 80, 30)` for cadence
+- hour 14
+
+**Fitting:** minimise the mean binary cross-entropy between `σ(b + w·x)` and the soft target `legacy_score/100`.
+- Exclude flow-firing grid points from fitting, because the guardrail handles them.
+- Use plain numpy gradient descent: 5,000 iterations, learning rate 0.5, starting from zeros.
+- Round the weights to 4 decimals.
+
+**Parity cases:** 40 cases, made of:
+- 30 points from the grid, chosen deterministically (`grid()[::k]`);
+- the 2 `AuditFixesTest` cases;
+- 4 edge cases (cadence 0, screen −5, std 0, counts 4 vs 5);
+- 4 cases with all baselines present.
+
+- [ ] **Step 4: Run the fit**
+
+Run `cd src/backend && ../.venv/bin/python -m ml.fit_defaults`, then the tests. **Expected:** PASS.
+
+If the mean absolute difference is above 8, change features or normalisation as the spec allows (spec §5.3). Do not loosen the test. Update the spec and the fixture together.
+
+- [ ] **Step 5: Commit**
+
+`git commit -m "feat(ml): fit day-one defaults to legacy rules; parity fixture"` including both JSON files.
+
+### Task 3: Kotlin model core plus the parity test
+
+**Files:**
+- Create in `src/android/app/src/main/java/com/friday/node/ml/`: `ModelSpec.kt`, `FeatureExtractor.kt`, `StressModel.kt`, `ConfidenceCalculator.kt`
+- Modify: `src/android/app/build.gradle.kts`
+  - `android { sourceSets["main"].assets.srcDir("../../shared") }`
+  - `testImplementation("org.json:json:20240303")`
+- Test: `src/android/app/src/test/java/com/friday/node/ml/ParityTest.kt`
+
+**Interfaces:**
+- Produces:
+  - `data class ModelSpec(...)` with `companion fun fromJson(json: String): ModelSpec` and `fun load(context: Context): ModelSpec`. `load` reads the asset `friday_model_spec.json` once and caches it.
+  - `data class Baseline(val mean: Double, val std: Double, val count: Long)`.
+  - `data class FeatureInput(val appSwitches: Int, val notifications: Int, val typingCadenceMs: Long, val screenOnSec: Int, val hour: Int, val focusedApp: String?, val domainCategory: String?, val baselines: Map<String, Baseline>)`.
+  - `data class FeatureVector(val values: DoubleArray, val present: BooleanArray)`.
+  - `object FeatureExtractor { fun extract(input: FeatureInput, spec: ModelSpec): FeatureVector }`.
+  - `data class Assessment(val p: Double, val score: Int, val band: String, val status: String, val flow: Boolean, val confidence: Int, val learning: Boolean, val features: FeatureVector)`.
+  - `object StressModel { fun assess(input: FeatureInput, spec: ModelSpec, weights: DoubleArray = spec.defaultWeights, bias: Double = spec.defaultBias): Assessment; fun predictP(x: DoubleArray, w: DoubleArray, b: Double): Double; fun bandFor(score: Int, spec: ModelSpec): String }`.
+  - `object ConfidenceCalculator { fun compute(p: Double, present: BooleanArray, minSamples: Long, spec: ModelSpec): Pair<Int, Boolean> }`. Returns `(confidence, learning)`.
+
+- [ ] **Step 1: Write failing `ParityTest`**
+
+Read `File("../../shared/ml_parity_cases.json")`. The unit-test working directory is `src/android/app`. Read `friday_model_spec.json` the same way.
+
+For every case, map the input to `FeatureInput` and assert equality with `expected`: doubles within 1e-6; `score`, `band`, `status`, `confidence` and `learning` exactly.
+
+- [ ] **Step 2: Run**
+
+Run `cd src/android && ./gradlew --offline :app:testDebugUnitTest --tests 'com.friday.node.ml.ParityTest'`. **Expected:** compile FAIL.
+
+- [ ] **Step 3: Implement the four files**
+
+Mirror Task 1's rules exactly.
+- Rounding: use `Math.round` (half-up), the same as Python's `round` for these values. If the parity test exposes a half-even mismatch, switch Python to `math.floor(x + 0.5)`.
+- Category strings and app substrings come from the spec. Do not hard-code them.
+
+- [ ] **Step 4: Run.** **Expected:** PASS.
+
+- [ ] **Step 5: Commit**
+
+`git commit -m "feat(android-ml): Kotlin model core with Python parity test"`
+
+### Task 4: Wire the model into `LocalFallbackEngine`; real confidence, per-window dashboard and shared band constants
+
+**Files:**
+- Modify:
+  - `utils/LocalFallbackEngine.kt:107-183`: replace the scoring body; keep the signatures.
+  - `MainActivity.kt:596-628`: confidence and window-so-far.
+  - `ContextObjectBuilder.kt:225-229`: add fields.
+  - `MainScreens.kt` band literals.
+  - `src/laptop/content.js`
+- Create: `ml/StressBands.kt`
+- Test: the existing `AuditFixesTest.kt` (unchanged); new `ml/BandsConsistencyTest.kt`; Python `test_extension_threshold_matches_spec` in `test_ml.py`
+
+**Interfaces:**
+- Consumes: Task 3's `StressModel.assess`, `ModelSpec.load`, `FeatureInput`.
+- Produces:
+  - `OfflineEvaluationResult` gains `val band: String = "STABLE"`, `val confidence: Int = 0`, `val learning: Boolean = true`, `val assessment: Assessment? = null`. The new fields have defaults, so existing constructors compile.
+  - `object StressBands { const val ELEVATED = 50; const val FOCUS_SHIELD = 65; const val CRITICAL = 75 }`.
+  - `ContextObject.user_state` gains `confidence` (Int), `stress_band` (String), `score_source: "device"`, `ml_features` (list of 14 numbers), `ml_present` (list of 14 booleans), `ml_flow` (Boolean) and `ml_min_samples` (Int). Task 8 uses the last four, so the hub can score the phone's own features: the hub has no Welford baselines of its own.
+  - `ModelStore` (Task 6) does not exist yet. Until then, `LocalFallbackEngine` uses `spec.defaultWeights`. In Task 6 it switches to `ModelStore.activeWeights(context)`.
+
+- [ ] **Step 1: Write the failing test**
+
+`BandsConsistencyTest.bandsMatchSpec`: load the spec from `../../shared` and assert `StressBands.*` equals `spec.bands`.
+
+Add a Python test, `test_extension_threshold_matches_spec`: read `src/laptop/content.js` and assert that it contains `const FRIDAY_FOCUS_SHIELD_THRESHOLD = 65;` and no `stressScore >= 70`.
+
+- [ ] **Step 2: Run both.** **Expected:** FAIL.
+
+- [ ] **Step 3: Implement**
+
+**`LocalFallbackEngine`:**
+- Builds `FeatureInput` from its arguments. `baselines` comes from `db.getPersonalBaseline(...)`, using `rollingMean`, the std as computed by `calculateZScore`, and `sampleCount`. `hour` is the local hour.
+- With no context or db, `baselines` is empty.
+- Calls `StressModel.assess`.
+- Keeps the recommendation strings and the `recordBaseline` behaviour.
+- The returned `stressScore`, `cognitiveLoadStatus` and `empatheticRecommendation` keep their meaning.
+
+**`MainActivity`:**
+- Confidence becomes `if (result.learning) "Learning..." else "${result.confidence}%"`.
+- **Window so far:** reset `appSwitchesCount` / `notificationsCount` when the service broadcasts `com.friday.node.WINDOW_CLOSED`. The service sends it right after `buildAndReset` in `FRIDAYForegroundService`.
+
+**Band literals:** replace them in `MainScreens.kt`, `MainActivity.kt` and `FRIDAYForegroundService.kt` with `StressBands.*`.
+
+**`content.js`:** add `const FRIDAY_FOCUS_SHIELD_THRESHOLD = 65;` and use it at lines 331, 332 and 959.
+
+- [ ] **Step 4: Run all three suites.** **Expected:** PASS. `AuditFixesTest` must pass without edits.
+
+- [ ] **Step 5: Commit**
+
+`git commit -m "feat(ml): LocalFallbackEngine uses shared model; real confidence; unified band constants"`
+
+---
+
+## Phase 2: Labels and on-device learning
+
+### Task 5: v4 storage plus the `MlRepository`
+
+**Files:**
+- Create: `ml/MlRepository.kt` (an interface, plus `SqliteMlRepository` backed by `RoomDatabase`)
+- Modify: `data/local/RoomDatabase.kt`
+  - `DATABASE_VERSION = 4`
+  - create both tables in `onCreate`
+  - `if (oldVersion < 4)` in `onUpgrade` creates them
+- Test: `ml/InMemoryMlRepository.kt` in the test sources, plus `ml/RepositoryContractTest.kt`
+
+**Interfaces:**
+- Produces:
+  - `data class MlSample(val id: String, val ts: Long, val features: DoubleArray, val present: BooleanArray, val p: Double, val label: Int?, val labelSource: String?, val uploaded: Boolean)`.
+  - `data class MlModel(val version: String, val specVersion: Int, val weights: DoubleArray, val bias: Double, val source: String, val createdAt: Long, val evalLogloss: Double?, val active: Boolean)`. `source` is one of `default`, `local` or `hub`.
+  - `interface MlRepository` with these methods:
+    - `insertSample(s)`
+    - `labelLatestSample(label: Int, source: String, now: Long): MlSample?`. Labels the newest unlabelled sample from the last 15 minutes and returns it, or returns `null`.
+    - `lastLabelTs(): Long?`
+    - `labelledSamples(): List<MlSample>` (ordered by `ts`)
+    - `samplesByIds(ids: List<String>)`
+    - `unuploaded(limit: Int): List<MlSample>`
+    - `markUploaded(ids)`
+    - `prune(now: Long)`: removes unlabelled samples older than 7 days, and keeps only the newest 5,000 labelled samples
+    - `activeModel(): MlModel?`
+    - `saveModel(m: MlModel, activate: Boolean)`. Keeps the previous active model and deactivates the others.
+    - `previousModel(): MlModel?`
+    - `clearModels()`
+
+Table DDL, exactly as in spec §5.7:
+- `ml_samples(id TEXT PRIMARY KEY, ts INTEGER, features_json TEXT, missing_mask TEXT, p REAL, label INTEGER, label_source TEXT, uploaded INTEGER DEFAULT 0)`
+- `ml_models(version TEXT PRIMARY KEY, spec_version INTEGER, weights_json TEXT, source TEXT, created_at INTEGER, eval_logloss REAL, active INTEGER DEFAULT 0)`
+
+**Note:** the SQLite implementation can't be unit-tested on the JVM without Robolectric, which isn't in the offline cache. The contract test runs against `InMemoryMlRepository`. The SQLite implementation is verified on a device in Task 12.
+
+- [ ] **Step 1: Write `RepositoryContractTest` against `InMemoryMlRepository`**
+
+Cover:
+- prune by age and by cap (5,001 labelled rows → 5,000 remain, the oldest removed);
+- the 15-minute window in `labelLatestSample`;
+- `saveModel` activation keeping exactly one active model;
+- `previousModel` returning the previously active one.
+
+- [ ] **Step 2: Run.** **Expected:** FAIL.
+
+- [ ] **Step 3: Implement**
+
+Implement the interface, the in-memory fake (in test sources) and `SqliteMlRepository`. The SQLite version stores the JSON arrays with `org.json`. Add the v4 migration.
+
+- [ ] **Step 4: Run.** **Expected:** PASS. Also run the existing suite.
+
+- [ ] **Step 5: Commit**
+
+`git commit -m "feat(android-ml): v4 ml_samples/ml_models storage and repository"`
+
+### Task 6: `OnlineTrainer` and `ModelStore`
+
+**Files:**
+- Create: `ml/OnlineTrainer.kt`, `ml/ModelStore.kt`
+- Modify: `LocalFallbackEngine.kt` (use `ModelStore.activeWeights`)
+- Test: `ml/OnlineTrainerTest.kt`, `ml/ModelStoreTest.kt`
+
+**Interfaces:**
+- Consumes: `MlRepository` (Task 5), `ModelSpec` and `StressModel.predictP` (Task 3).
+- Produces:
+  - `object OnlineTrainer { fun step(w: DoubleArray, b: Double, x: DoubleArray, y: Int, spec: ModelSpec): Pair<DoubleArray, Double> }`. One SGD step on cross-entropy with the L2 penalty toward `spec.defaultWeights`, then clipping to `default ± clip`. The bias has no penalty.
+  - `class ModelStore(private val repo: MlRepository, private val spec: ModelSpec)` with these methods:
+    - `activeWeights(): Pair<DoubleArray, Double>`. Falls back to the defaults.
+    - `onLabel(label: Int, now: Long): Boolean`. Returns `false` when rate-limited or when there is no sample to label. Otherwise it labels the latest sample, runs one step and saves the result as `source = "local"`.
+    - `logloss(w, b, samples): Double`
+    - `considerHubUpdate(update: HubModelUpdate, now: Long): AcceptResult`. Task 11 implements the body; declare the types now.
+    - `reset()`: clears the models, so the defaults apply.
+  - `companion fun get(context: Context): ModelStore` (a lazy singleton using `SqliteMlRepository`).
+  - `data class HubModelUpdate(val version: String, val specVersion: Int, val weights: DoubleArray, val bias: Double, val holdoutIds: List<String>, val trainedUntilTs: Long)`.
+  - `enum class AcceptResult { ACCEPTED, REJECTED_SPEC, REJECTED_TOO_FEW, REJECTED_WORSE }`.
+
+- [ ] **Step 1: Write failing tests**
+
+**`OnlineTrainerTest`:**
+- `stepMovesTowardLabel`: `p` after a step with `y = 1` is greater than before.
+- `clipHolds`: 10,000 steps with `y = 1` on a large `x` keeps every `w[i]` within `default[i] ± 3`.
+- `l2PullsTowardDefaults`: with `x = 0` and `w = default + 1`, a step moves `w` toward the default.
+
+**`ModelStoreTest`** (in-memory repository):
+- `labelRateLimited`: a second `onLabel` within 15 minutes returns `false`.
+- `labelUpdatesActiveModel`: after a label, `activeWeights()` differs from the defaults and the active source is `local`.
+- `resetReturnsDefaults`.
+
+- [ ] **Step 2: Run.** **Expected:** FAIL.
+
+- [ ] **Step 3: Implement**
+
+The gradient for one sample:
+- `g = p − y`
+- `wᵢ ← clip(wᵢ − lr·(g·xᵢ + λ·(wᵢ − dᵢ)), dᵢ ± clip)`
+- `b ← b − lr·g`
+
+- [ ] **Step 4: Run all Android tests.** **Expected:** PASS.
+
+- [ ] **Step 5: Commit**
+
+`git commit -m "feat(android-ml): on-device SGD trainer and model store"`
+
+### Task 7: Record a sample per window; check-in UI; Reset model
+
+**Files:**
+- Modify:
+  - `FRIDAYForegroundService.kt`: after `buildAndReset`, insert an `MlSample` from the assessment, call `repo.prune(now)`, and send the `WINDOW_CLOSED` broadcast.
+  - `MainScreens.kt`: add the check-in row on the dashboard stress card and a "Reset model" button in the Settings → On-device AI card.
+  - `MainActivity.kt`: wire the callbacks.
+- Test: `ml/CheckInMappingTest.kt`
+
+**Interfaces:**
+- Consumes: `ModelStore.onLabel`, `ModelStore.reset`.
+- Produces: `object CheckIn { fun labelFor(choice: Choice, displayedScore: Int): Int }` with `enum Choice { CALMER, ABOUT_RIGHT, MORE_STRESSED }`.
+  - `CALMER` → 0
+  - `MORE_STRESSED` → 1
+  - `ABOUT_RIGHT` → 1 if `displayedScore ≥ 50`, otherwise 0
+
+UI text:
+- Title: "Does this feel right?"
+- Buttons: "😌 Calmer", "👍 About right", "😣 More stressed"
+- Toast when rate-limited: "Thanks — you can check in again in a few minutes"
+- Toast on success: "Got it — FRIDAY is learning"
+- Reset button: "Reset model", which asks for confirmation and then toasts "Model reset to defaults"
+
+- [ ] **Step 1: Write the failing `CheckInMappingTest`**
+
+Cover all three choices, including `ABOUT_RIGHT` at 49 and at 50.
+
+- [ ] **Step 2: Run.** **Expected:** FAIL.
+
+- [ ] **Step 3: Implement the mapping and wire the UI and service**
+
+Disable the buttons while the score shows "Learning…".
+
+- [ ] **Step 4: Run tests and `:app:compileDebugKotlin`.** **Expected:** PASS.
+
+- [ ] **Step 5: Commit**
+
+`git commit -m "feat(android-ml): per-window samples, check-in labels, reset model"`
+
+---
+
+## Phase 3: Hub sync and the "Hub" score
+
+### Task 8: Hub storage, `ML_SAMPLES_SYNC` / ACK, `STRESS_ASSESSMENT`
+
+**Files:**
+- Create: `src/backend/ml/store.py`
+- Modify:
+  - `src/backend/database/sqlite_store.py`: create the tables in its schema setup, and wipe them in the `DELETE /api/my-data` path at about `:594-615`.
+  - `src/backend/main.py`: the `/ws/android` loop, after the HMAC block (about `:1060-1100`).
+- Test: `src/backend/test/test_ml.py` (class `HubSyncTests`, using the `FastAPIEndpointTests` setup pattern from `test_audit_fixes.py:258-273`)
+
+**Interfaces:**
+- Consumes: `ml.features.assess` / `predict_p`, `load_spec`.
+- Produces:
+  - SQLite tables:
+    - `ml_samples(device_id TEXT, id TEXT, ts INTEGER, payload TEXT, PRIMARY KEY(device_id, id))`. `payload` is encrypted with the existing `_encrypt_payload`.
+    - `ml_models(device_id TEXT, version TEXT, source TEXT, weights_json TEXT, bias REAL, created_at INTEGER, PRIMARY KEY(device_id, version))`.
+  - `store.py` functions:
+    - `upsert_samples(db, device_id, samples) -> list[str]` returns the IDs it accepted.
+    - `labelled_samples(db, device_id) -> list[dict]`
+    - `latest_weights(db, device_id, spec) -> (weights, bias, version)`. Prefers source `hub`, then `device`, then the defaults.
+    - `save_model(db, device_id, version, source, weights, bias)`
+  - Incoming message: `{"type":"ML_SAMPLES_SYNC","device_id":…,"spec_version":1,"current_model":{"version","weights","bias"},"samples":[{"id","ts","features","present","p","label","label_source"}]}`.
+    - Reply: `{"type":"ML_SAMPLES_ACK","ids":[…]}`.
+    - A batch with more than 200 samples gets `{"error":"batch_too_large"}`.
+    - A `spec_version` mismatch gets an ACK with an empty `ids` list.
+  - After each accepted `ContextObject` that carries `user_state.ml_features`, send `{"type":"STRESS_ASSESSMENT","score","band","confidence","source":"hub","model_version","ts"}`.
+    - Scoring: apply `predict_p` to `ml_features` with `latest_weights`, then the flow guardrail when `user_state.ml_flow` is true.
+    - Confidence: computed from `ml_present` and `ml_min_samples`.
+    - If `ml_features` is absent (an old phone), send nothing.
+
+- [ ] **Step 1: Write failing tests**
+
+- `test_sync_idempotent`: send the same batch twice; there is 1 row per ID and both ACKs list the IDs.
+- `test_batch_too_large`
+- `test_assessment_uses_same_model`: for a context whose `ml_features` come from a parity case, the hub `score` equals the case's expected score when weights are the defaults.
+- `test_old_phone_no_assessment`: a context without `ml_features` gets no `STRESS_ASSESSMENT`.
+- `test_delete_my_data_wipes_ml`
+- Existing `test_audit_fixes.py` still passes.
+
+- [ ] **Step 2: Run.** **Expected:** FAIL.
+
+- [ ] **Step 3: Implement.** Run blocking DB calls via `asyncio.to_thread`, as nearby code does.
+
+- [ ] **Step 4: Run the backend suite.** **Expected:** PASS.
+
+- [ ] **Step 5: Commit**
+
+`git commit -m "feat(hub-ml): sample sync with ACK, same-model STRESS_ASSESSMENT, wipe on erase"`
+
+### Task 9: Phone sends the sync and shows the hub score
+
+**Files:**
+- Modify:
+  - `data/remote/WebSocketManager.kt`: after the existing cache flush on connect, and every window while connected, send `ML_SAMPLES_SYNC` (≤ 200, signed with `CryptoUtils.signPayload`). Handle `ML_SAMPLES_ACK` (`markUploaded`) and `STRESS_ASSESSMENT` (broadcast it).
+  - `MainActivity.kt`: the display-source logic.
+  - `MainScreens.kt`: the source label under the score.
+- Create: `ml/ScoreSource.kt`
+- Test: `ml/ScoreSourceTest.kt`
+
+**Interfaces:**
+- Consumes: `MlRepository.unuploaded` / `markUploaded`, `ModelStore.activeWeights`.
+- Produces: `object ScoreSource { fun choose(device: Int, hub: Int?, hubTs: Long?, now: Long, previousShown: Int?): Pair<Int, String> }`.
+  - Returns `(shown, "Hub")` when `hub` is not null and `now − hubTs < 120_000`; otherwise `(device, "On-device")`.
+  - When the source changes, `shown` is the midpoint between `previousShown` and the new value, rounded. That is the one-window smoothing step.
+
+- [ ] **Step 1: Write the failing `ScoreSourceTest`**
+
+- Fresh hub value → `"Hub"`.
+- 121 s old → `"On-device"`.
+- Null hub (an old hub) → `"On-device"`.
+- A source switch from 40 to a new 60 → 50.
+- The same source again → 60.
+
+- [ ] **Step 2: Run.** **Expected:** FAIL.
+
+- [ ] **Step 3: Implement and wire**
+
+`markUploaded` only for IDs in the ACK, so unACKed samples are re-sent on the next connect.
+
+- [ ] **Step 4: Run all suites plus `:app:compileDebugKotlin`.** **Expected:** PASS.
+
+- [ ] **Step 5: Commit**
+
+`git commit -m "feat(android-ml): upload samples to hub and show fresh hub score with source label"`
+
+---
+
+## Phase 4: Hub retraining and safe updates
+
+### Task 10: Hub retraining (`train.py`) and `MODEL_UPDATE`
+
+**Files:**
+- Create: `src/backend/ml/train.py`
+- Modify: `main.py` (after an `ML_SAMPLES_SYNC` that adds labels, check the trigger and send `MODEL_UPDATE`)
+- Test: `test_ml.py` (class `TrainTests`)
+
+**Interfaces:**
+- Consumes: `store.labelled_samples`, `store.latest_weights`, `store.save_model`, the spec.
+- Produces:
+  - `should_retrain(n_labelled: int, n_new_since_last: int, spec) -> bool`: true when `n_labelled ≥ 20` and `n_new_since_last ≥ 5`.
+  - `train(samples: list[dict], init_w, init_b, spec) -> dict`. Returns `{weights, bias, holdout_ids, holdout_logloss, trained_until_ts}`.
+    - Samples are sorted by `ts`. The last `ceil(0.2·n)` are held out. Full-batch gradient descent on the rest uses the same objective as `OnlineTrainer`: L2 toward the defaults, clipping to ±3, 500 iterations at `lr = 0.1`.
+    - `trained_until_ts` is the timestamp of the last training sample.
+  - Message: `{"type":"MODEL_UPDATE","version":"hub-<device>-<unix>","spec_version":1,"weights","bias","holdout_ids","holdout_logloss","trained_until_ts"}`. Save it with source `hub`.
+  - Track "new since last" with the model's `created_at` compared to the label timestamps.
+
+- [ ] **Step 1: Write failing tests**
+
+- `test_should_retrain_thresholds`: (19, 10) → False; (20, 4) → False; (20, 5) → True.
+- `test_train_improves_separable`: with 60 synthetic samples where `y = 1` if and only if `raw_switches > 0.5`, the hold-out log-loss after training is below the log-loss of the defaults on the same hold-out.
+- `test_clip_and_holdout`: every weight is within `default ± 3`; `holdout_ids` are the newest 20 %.
+- `test_model_update_sent_after_enough_labels`: over the WebSocket, sync 20 labelled samples, then 5 more, and receive `MODEL_UPDATE`.
+
+- [ ] **Step 2: Run.** **Expected:** FAIL.
+
+- [ ] **Step 3: Implement**
+
+- [ ] **Step 4: Run the backend suite.** **Expected:** PASS.
+
+- [ ] **Step 5: Commit**
+
+`git commit -m "feat(hub-ml): numpy retraining with time-ordered holdout and MODEL_UPDATE"`
+
+### Task 11: Phone accepts or rejects `MODEL_UPDATE`
+
+**Files:**
+- Modify:
+  - `ml/ModelStore.kt`: the body of `considerHubUpdate`.
+  - `WebSocketManager.kt`: parse `MODEL_UPDATE` → `HubModelUpdate`, call the store, and log the result.
+- Test: `ml/ModelStoreTest.kt` (more cases)
+
+**Interfaces:**
+- Consumes: Task 6's types.
+- `considerHubUpdate` returns the following, checking in this order:
+  1. `REJECTED_SPEC` when the spec version differs.
+  2. Evaluation samples = `samplesByIds(holdoutIds)` that are labelled, plus labelled samples with `ts > trainedUntilTs`, de-duplicated. `REJECTED_TOO_FEW` when there are fewer than 5.
+  3. `ACCEPTED` when `logloss(candidate) ≤ logloss(current)` on those samples. The candidate is saved as `source = "hub"`, `active`, with `evalLogloss` set.
+  4. Otherwise `REJECTED_WORSE`, and the current model stays active.
+
+- [ ] **Step 1: Write failing tests**
+
+- `rejectsSpecMismatch`
+- `rejectsTooFew` (4 samples)
+- `acceptsBetter`
+- `rejectsWorse` (the active model is unchanged)
+- `excludesSamplesNotInHoldoutOrNewer`: labelled samples older than `trainedUntilTs` and not in `holdoutIds` must not affect the decision.
+
+- [ ] **Step 2: Run.** **Expected:** FAIL.
+
+- [ ] **Step 3: Implement**
+
+- [ ] **Step 4: Run all suites.** **Expected:** PASS.
+
+- [ ] **Step 5: Commit**
+
+`git commit -m "feat(android-ml): accept hub model updates only when not worse out-of-sample"`
+
+### Task 12: Final verification and docs
+
+**Files:**
+- Modify:
+  - `ISSUES.md`: mark B6 (split-brain scoring) as resolved by the shared model, and add a "Local-first ML" note.
+  - `project_architecture.md`: add the on-device ML package and the three new messages to diagrams 1 and 2.
+  - `src/backend/.env.example`: no change needed, because there are no new variables. State this in the commit body.
+
+- [ ] **Step 1: Run every suite**
+
+Run the backend suite, Android `:app:testDebugUnitTest` plus `:app:assembleDebug`, and `node --check src/laptop/*.js`. **Expected:** all pass.
+
+- [ ] **Step 2: Check the APK size**
+
+Compare the `app-debug.apk` size before and after (git stash, or the earlier build). **Expected:** growth ≤ 100 KB.
+
+- [ ] **Step 3: Manual device QA**
+
+Record the result of each check in the PR description:
+
+1. A fresh install shows "Learning…", then a percentage after 5 windows.
+2. The check-in toasts, and a second tap within 15 minutes is rate-limited.
+3. Upgrading from the v3 database keeps buffered events and saved items. Install the old APK, create data, then install the new one.
+4. With the hub connected, the score label changes to "Hub" within one window; after you stop the hub it returns to "On-device" within 2 minutes.
+5. The hub logs `MODEL_UPDATE` after 25 check-ins, and the phone logs the accept or reject result.
+6. "Reset model" restores the defaults.
+
+- [ ] **Step 4: Commit**
+
+`git commit -m "docs: local-first ML status in ISSUES and architecture diagrams"`

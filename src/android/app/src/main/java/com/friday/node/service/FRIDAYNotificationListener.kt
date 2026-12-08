@@ -111,12 +111,17 @@ class FRIDAYNotificationListener : NotificationListenerService() {
         if (packageName == this.packageName || packageName == "com.friday.node") return
 
         val extras: Bundle = sbnRef.notification.extras
-        val rawTitle = extras.getString("android.title") ?: "Unknown Sender"
+        val rawTitle = extras.getCharSequence("android.title")?.toString()
+            ?: extras.getString("android.title")
+            ?: "Unknown Sender"
         val rawText = extras.getCharSequence("android.text")?.toString() ?: extras.getString("android.text") ?: ""
         val category = sbnRef.notification.category ?: "general"
 
         // Sprint 1 Privacy Sanitizer: Check sensitive blacklist policy
         val isSensitivePackage = sensitivePackagePrefixes.any { packageName.startsWith(it, ignoreCase = true) }
+        val isGhostMode = com.friday.node.utils.BatteryOptimizer.getCurrentMode() ==
+            com.friday.node.utils.BatteryOptimizer.RuntimeMode.GHOST
+        val isSuppressed = isSensitivePackage || isGhostMode
 
         val finalTitle: String
         val finalText: String
@@ -126,22 +131,18 @@ class FRIDAYNotificationListener : NotificationListenerService() {
             finalTitle = "[Private Notification]"
             finalText = "Content suppressed by FRIDAY Privacy Guard"
             Log.d(TAG, "Privacy Sanitizer suppressed sensitive notification from package: $packageName")
+        } else if (isGhostMode) {
+            finalTitle = "Hidden for Resource Optimization"
+            finalText = "Content suppressed under Ghost Mode"
         } else {
-            // Respect battery saver Ghost mode
-            val currentMode = com.friday.node.utils.BatteryOptimizer.evaluateSystemState(this)
-            if (currentMode == com.friday.node.utils.BatteryOptimizer.RuntimeMode.GHOST) {
-                finalTitle = "Hidden for Resource Optimization"
-                finalText = "Content suppressed under Ghost Mode"
-            } else {
-                finalTitle = sanitizeInput(rawTitle)
-                finalText = sanitizeInput(rawText)
-            }
+            finalTitle = sanitizeInput(rawTitle)
+            finalText = sanitizeInput(rawText)
         }
 
         val eventMap = mapOf(
             "message_id" to "msg_${System.currentTimeMillis()}_${packageName.hashCode()}",
             "sequence_number" to sequenceNumber++,
-            "timestamp" to System.currentTimeMillis() / 1000.0,
+            "timestamp" to System.currentTimeMillis().toDouble(),
             "package_id" to packageName,
             "category" to category,
             "title" to finalTitle,
@@ -149,24 +150,28 @@ class FRIDAYNotificationListener : NotificationListenerService() {
             "priority" to sbnRef.notification.priority
         )
 
-        // Send local broadcast for UI updates
+        // Send local broadcast for in-app UI updates only (scoped to our package)
         val localIntent = android.content.Intent("com.friday.node.NOTIFICATION_INTERCEPTED").apply {
+            setPackage(this@FRIDAYNotificationListener.packageName)
             putExtra("package_name", packageName)
             putExtra("category", category)
             putExtra("title", finalTitle)
             putExtra("content", finalText)
+            putExtra("is_suppressed", isSuppressed)
             putExtra("timestamp", System.currentTimeMillis())
         }
         sendBroadcast(localIntent)
 
         if (!isUserActive) {
             synchronized(missedBuffer) {
+                if (missedBuffer.size >= 200) {
+                    missedBuffer.removeAt(0)
+                }
                 missedBuffer.add(eventMap)
             }
-            Log.d(TAG, "Device Inactive. Enqueued to offline buffer bundle: $packageName")
         } else {
-            // Active tracker updates stream down the live WebSocket pipe instantly
-            sendEventToService("ACTION_STREAM_LIVE_NOTIF", eventMap)
+            // Stream metadata via scoped broadcast so running foreground service is not restarted per notification.
+            sendEventToService("com.friday.node.LIVE_NOTIF_SIGNAL", eventMap)
         }
     }
 
@@ -176,15 +181,26 @@ class FRIDAYNotificationListener : NotificationListenerService() {
         return piiSanitized.replace(otpRegex, "[REDACTED_SECURITY_CODE]")
     }
 
+    private fun startForegroundCompat(intent: Intent) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(intent)
+            } else {
+                startService(intent)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to dispatch to FRIDAYForegroundService: ${e.message}")
+        }
+    }
+
     private fun sendEventToService(actionStr: String, payload: Map<String, Any>) {
-        val intent = Intent(this, FRIDAYForegroundService::class.java).apply {
-            action = actionStr
+        val intent = Intent(actionStr).apply {
+            setPackage(packageName)
             putExtra("EXTRA_PACKAGE_ID", payload["package_id"] as String)
-            putExtra("EXTRA_TITLE", payload["title"] as String)
-            putExtra("EXTRA_CONTENT", payload["content"] as String)
+            putExtra("EXTRA_CATEGORY", payload["category"] as String)
             putExtra("EXTRA_TIMESTAMP", payload["timestamp"] as Double)
         }
-        startService(intent)
+        sendBroadcast(intent)
     }
 
     private fun dispatchInactivityDigest() {
@@ -195,18 +211,16 @@ class FRIDAYNotificationListener : NotificationListenerService() {
             copy
         }
 
-        // Format into an atomic telemetry frame to request processing
-        val intent = Intent(this, FRIDAYForegroundService::class.java).apply {
-            action = "ACTION_PROCESS_INACTIVITY_BATCH"
+        // Summarize counts per app on the device so raw notification text never leaves the phone
+        val appCounts = accumulatedEvents.groupingBy { (it["package_id"] as? String ?: "unknown").substringAfterLast(".") }.eachCount()
+        val digestText = appCounts.entries.joinToString(", ") { "${it.value} from ${it.key}" }
+
+        val intent = Intent("com.friday.node.PROCESS_INACTIVITY_BATCH").apply {
+            setPackage(packageName)
             putExtra("EXTRA_BATCH_SIZE", accumulatedEvents.size)
-            
-            // Format into structural text blocks for model processing
-            val stringPayload = accumulatedEvents.joinToString("\n") { item ->
-                "[App: ${item["package_id"]}] ${item["title"]}: ${item["content"]}"
-            }
-            putExtra("EXTRA_BATCH_RAW_TEXT", stringPayload)
+            putExtra("EXTRA_BATCH_SUMMARY_TEXT", digestText)
         }
-        startService(intent)
+        sendBroadcast(intent)
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {

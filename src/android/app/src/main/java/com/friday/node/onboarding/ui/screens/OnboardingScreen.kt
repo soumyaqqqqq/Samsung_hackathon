@@ -167,6 +167,10 @@ fun OnboardingScreen(
                         isInitializing = uiState.isInitializing,
                         modules = uiState.modules,
                         error = uiState.error,
+                        onBack = { viewModel.previousStep() },
+                        onRetry = {
+                            viewModel.initializeSensingNode(deviceId) { }
+                        },
                         onNextStep = { viewModel.nextStep() }
                     )
                 }
@@ -189,12 +193,16 @@ fun SwipeToStartButton(
     val dragAmount = remember { Animatable(0f) }
     var isTriggered by remember { mutableStateOf(false) }
 
+    val isDark = isSystemInDarkTheme()
+    val trackFill = if (isDark) Color(0xFF1E1E1E) else Color(0xFFF0F0F0)
+    val knobIconTint = FigmaBg
+
     BoxWithConstraints(
         modifier = modifier
             .fillMaxWidth()
             .height(64.dp)
             .clip(RoundedCornerShape(32.dp))
-            .background(Color(0xFFF0F0F0))
+            .background(trackFill)
             .border(2.dp, FigmaTextPrimary, RoundedCornerShape(32.dp))
     ) {
         val widthPx = constraints.maxWidth.toFloat()
@@ -285,7 +293,7 @@ fun SwipeToStartButton(
                     lineTo(size.width, size.height / 2)
                     lineTo(size.width - 6.dp.toPx(), size.height / 2 + 6.dp.toPx())
                 }
-                drawPath(path, Color.White, style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round))
+                drawPath(path, knobIconTint, style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round))
             }
         }
     }
@@ -393,6 +401,7 @@ fun IdentityStepContent(
                         fontFamily = FontFamily.Monospace,
                         modifier = Modifier.padding(bottom = 8.dp)
                     )
+                    val fieldBg = if (isSystemInDarkTheme()) Color(0xFF1C1C1E) else Color(0xFFF3F3F3)
                     OutlinedTextField(
                         value = name,
                         onValueChange = onNameChanged,
@@ -404,8 +413,8 @@ fun IdentityStepContent(
                             fontWeight = FontWeight.Bold
                         ),
                         colors = OutlinedTextFieldDefaults.colors(
-                            focusedContainerColor = Color(0xFFF3F3F3),
-                            unfocusedContainerColor = Color(0xFFF3F3F3),
+                            focusedContainerColor = fieldBg,
+                            unfocusedContainerColor = fieldBg,
                             focusedBorderColor = BlockLime,
                             unfocusedBorderColor = FigmaOutlineVariant,
                             cursorColor = FigmaTextPrimary
@@ -454,6 +463,7 @@ fun IdentityStepContent(
                         ).show()
                     }
 
+                    val dobBg = if (isSystemInDarkTheme()) Color(0xFF1C1C1E) else Color(0xFFF3F3F3)
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -489,7 +499,7 @@ fun IdentityStepContent(
                             colors = OutlinedTextFieldDefaults.colors(
                                 disabledTextColor = FigmaTextPrimary,
                                 disabledBorderColor = FigmaOutlineVariant,
-                                disabledContainerColor = Color(0xFFF3F3F3),
+                                disabledContainerColor = dobBg,
                                 disabledPlaceholderColor = FigmaOutlineVariant,
                                 disabledTrailingIconColor = FigmaTextSecondary
                             ),
@@ -636,6 +646,7 @@ fun IdentityStepContent(
                             fontWeight = FontWeight.Bold,
                             fontFamily = FontFamily.Monospace
                         )
+                        val arrowTint = FigmaBg
                         Canvas(modifier = Modifier.size(16.dp)) {
                             val path = Path().apply {
                                 moveTo(0f, size.height / 2)
@@ -644,7 +655,7 @@ fun IdentityStepContent(
                                 lineTo(size.width, size.height / 2)
                                 lineTo(size.width - 6.dp.toPx(), size.height / 2 + 6.dp.toPx())
                             }
-                            drawPath(path, Color.White, style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round))
+                            drawPath(path, arrowTint, style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round))
                         }
                     }
                 }
@@ -661,7 +672,7 @@ fun PermissionsStepContent(
     onBack: () -> Unit,
     onNext: () -> Unit
 ) {
-    val allGranted = modules.none { it.isEnabled && it.statusMessage != "GRANTED & ACTIVE" }
+    val allGranted = modules.any { it.isEnabled } && modules.none { it.isEnabled && it.statusMessage != "GRANTED & ACTIVE" }
     
     LazyColumn(
         modifier = Modifier
@@ -1086,6 +1097,8 @@ fun InitializationStepContent(
     isInitializing: Boolean,
     modules: List<SensorModule>,
     error: String?,
+    onBack: () -> Unit,
+    onRetry: () -> Unit,
     onNextStep: () -> Unit
 ) {
     // Automatically skip forward once finished
@@ -1153,7 +1166,7 @@ fun InitializationStepContent(
                         )
                         Text(
                             text = module.statusMessage,
-                            color = if (module.statusMessage.contains("COMPLETE") || module.statusMessage.contains("ACTIVE")) FigmaTextPrimary else FigmaTextSecondary,
+                            color = if (module.statusMessage.contains("SYNCING") || module.statusMessage.contains("ESTABLISHING") || module.statusMessage.contains("COMPLETE") || module.statusMessage.contains("ACTIVE")) FigmaTextPrimary else FigmaTextSecondary,
                             fontSize = 12.sp,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Bold
@@ -1191,6 +1204,35 @@ fun InitializationStepContent(
                 textAlign = TextAlign.Center,
                 modifier = Modifier.padding(horizontal = 16.dp)
             )
+
+            Spacer(modifier = Modifier.height(24.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Button(
+                    onClick = onBack,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = Color.Transparent),
+                    modifier = Modifier
+                        .weight(0.4f)
+                        .height(52.dp)
+                        .border(1.dp, FigmaOutline, RoundedCornerShape(12.dp))
+                ) {
+                    Text(text = "BACK", color = FigmaTextPrimary, fontFamily = FontFamily.Monospace)
+                }
+                Button(
+                    onClick = onRetry,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = FigmaTextPrimary, contentColor = FigmaBg),
+                    modifier = Modifier
+                        .weight(0.6f)
+                        .height(52.dp)
+                ) {
+                    Text(text = "RETRY", fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+                }
+            }
         }
     }
 }

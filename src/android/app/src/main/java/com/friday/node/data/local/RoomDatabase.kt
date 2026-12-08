@@ -1,31 +1,47 @@
 package com.friday.node.data.local
 
+import com.friday.node.ml.MlRepository
+import com.friday.node.ml.SqliteMlRepository
 import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import com.friday.node.utils.CryptoUtils
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.launch
+import java.util.concurrent.Executors
 
 class RoomDatabase private constructor(private val context: Context) : SQLiteOpenHelper(context, DATABASE_NAME, null, DATABASE_VERSION) {
 
+    // Single-threaded serialized DB dispatcher guarantees ordered Welford persistence under rapid sensor updates.
+    private val dbScope = CoroutineScope(SupervisorJob() + Executors.newSingleThreadExecutor().asCoroutineDispatcher())
+
     companion object {
         private const val DATABASE_NAME = "friday_local.db"
-        private const val DATABASE_VERSION = 2
+        private const val DATABASE_VERSION = 5
         private const val TABLE_EVENTS = "events"
         private const val TABLE_PERSONAL_BASELINE = "personal_baseline"
+        private const val TABLE_APP_ITEMS = "app_items"
 
         private const val KEY_MESSAGE_ID = "message_id"
         private const val KEY_TYPE = "type"
         private const val KEY_PAYLOAD = "payload"
         private const val KEY_TIMESTAMP = "timestamp"
 
-        // Baseline schema keys
         private const val KEY_METRIC_NAME = "metric_name"
         private const val KEY_ROLLING_MEAN = "rolling_mean"
         private const val KEY_ROLLING_M2 = "rolling_m2"
         private const val KEY_ROLLING_STD = "rolling_std"
         private const val KEY_SAMPLE_COUNT = "sample_count"
         private const val KEY_LAST_UPDATED = "last_updated"
+
+        private const val KEY_ITEM_ID = "id"
+        private const val KEY_ITEM_CATEGORY = "category"
+        private const val KEY_ITEM_TITLE = "title"
+        private const val KEY_ITEM_STATUS = "status"
+        private const val KEY_ITEM_CREATED_AT = "created_at"
 
         @Volatile
         private var instance: RoomDatabase? = null
@@ -59,6 +75,19 @@ class RoomDatabase private constructor(private val context: Context) : SQLiteOpe
             )
         """.trimIndent()
         db.execSQL(createBaselineTableQuery)
+
+        val createItemsTableQuery = """
+            CREATE TABLE IF NOT EXISTS $TABLE_APP_ITEMS (
+                $KEY_ITEM_ID INTEGER PRIMARY KEY AUTOINCREMENT,
+                $KEY_ITEM_CATEGORY TEXT,
+                $KEY_ITEM_TITLE TEXT,
+                $KEY_ITEM_STATUS TEXT,
+                $KEY_ITEM_CREATED_AT INTEGER
+            )
+        """.trimIndent()
+        db.execSQL(createItemsTableQuery)
+        db.execSQL(SqliteMlRepository.CREATE_SAMPLES)
+        db.execSQL(SqliteMlRepository.CREATE_MODELS)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -75,14 +104,61 @@ class RoomDatabase private constructor(private val context: Context) : SQLiteOpe
             """.trimIndent()
             db.execSQL(createBaselineTableQuery)
         }
+        if (oldVersion < 3) {
+            val createItemsTableQuery = """
+                CREATE TABLE IF NOT EXISTS $TABLE_APP_ITEMS (
+                    $KEY_ITEM_ID INTEGER PRIMARY KEY AUTOINCREMENT,
+                    $KEY_ITEM_CATEGORY TEXT,
+                    $KEY_ITEM_TITLE TEXT,
+                    $KEY_ITEM_STATUS TEXT,
+                    $KEY_ITEM_CREATED_AT INTEGER
+                )
+            """.trimIndent()
+            db.execSQL(createItemsTableQuery)
+        }
+        if (oldVersion < 4) {
+            db.execSQL(SqliteMlRepository.CREATE_SAMPLES)
+            db.execSQL(SqliteMlRepository.CREATE_MODELS)
+        }
+        if (oldVersion < 5) {
+            // Deactivate spec v1 linear weights on upgrade to spec v2 MLP+LoRA so v1 version names never mix with v2 weights.
+            db.execSQL("UPDATE ml_models SET active = 0 WHERE spec_version != 2")
+        }
+    }
+
+    val mlRepository: MlRepository by lazy { SqliteMlRepository { writableDatabase } }
+
+    private fun getSettingsPrefs(): android.content.SharedPreferences {
+        val settings = context.getSharedPreferences("friday_settings", Context.MODE_PRIVATE)
+        if (!settings.getBoolean("_migrated_from_friday_prefs", false)) {
+            val legacy = context.getSharedPreferences("friday_prefs", Context.MODE_PRIVATE)
+            if (legacy.contains("data_encryption")) {
+                settings.edit()
+                    .putBoolean("data_encryption", legacy.getBoolean("data_encryption", true))
+                    .putBoolean("_migrated_from_friday_prefs", true)
+                    .apply()
+            } else {
+                settings.edit().putBoolean("_migrated_from_friday_prefs", true).apply()
+            }
+        }
+        return settings
     }
 
     @Synchronized
     fun insertEvent(event: EventEntity): Boolean {
         val db = writableDatabase
-        val sharedPrefs = context.getSharedPreferences("friday_prefs", Context.MODE_PRIVATE)
+        val sharedPrefs = getSettingsPrefs()
         val isEncryptionEnabled = sharedPrefs.getBoolean("data_encryption", true)
-        val finalPayload = if (isEncryptionEnabled) CryptoUtils.encrypt(event.payload) else event.payload
+        val finalPayload = if (isEncryptionEnabled) {
+            try {
+                CryptoUtils.encrypt(event.payload)
+            } catch (e: Exception) {
+                android.util.Log.e("RoomDatabase", "Encryption failed; refusing plaintext cache", e)
+                return false
+            }
+        } else {
+            event.payload
+        }
 
         val values = ContentValues().apply {
             put(KEY_MESSAGE_ID, event.messageId)
@@ -109,7 +185,11 @@ class RoomDatabase private constructor(private val context: Context) : SQLiteOpe
 
             do {
                 val rawPayload = cursor.getString(payloadIndex)
-                val decryptedPayload = CryptoUtils.decrypt(rawPayload)
+                val decryptedPayload = CryptoUtils.decryptOrNull(rawPayload)
+                if (decryptedPayload == null) {
+                    android.util.Log.w("RoomDatabase", "Skipping unreadable encrypted event ${cursor.getString(idIndex)}")
+                    continue
+                }
                 events.add(
                     EventEntity(
                         messageId = cursor.getString(idIndex),
@@ -128,8 +208,11 @@ class RoomDatabase private constructor(private val context: Context) : SQLiteOpe
     fun deleteEvents(messageIds: List<String>) {
         if (messageIds.isEmpty()) return
         val db = writableDatabase
-        val placeholders = messageIds.joinToString(",") { "?" }
-        db.delete(TABLE_EVENTS, "$KEY_MESSAGE_ID IN ($placeholders)", messageIds.toTypedArray())
+        // SQLite caps bind parameters at 999 per statement; delete in chunks.
+        for (chunk in messageIds.chunked(500)) {
+            val placeholders = chunk.joinToString(",") { "?" }
+            db.delete(TABLE_EVENTS, "$KEY_MESSAGE_ID IN ($placeholders)", chunk.toTypedArray())
+        }
     }
 
     @Synchronized
@@ -144,36 +227,45 @@ class RoomDatabase private constructor(private val context: Context) : SQLiteOpe
         return count
     }
 
-    // ────────────────────────────────────────────────────────────────
-    // Personal Baseline Engine (Welford's Algorithm)
-    // ────────────────────────────────────────────────────────────────
+    private val baselineCache = java.util.concurrent.ConcurrentHashMap<String, PersonalBaseline>()
+    @Volatile
+    private var isCacheInitialized = false
 
-    /**
-     * Records a new numeric metric sample (e.g. app switch count, typing delay ms,
-     * notification frequency) and updates the rolling mean, M2, and standard deviation
-     * in O(1) time and O(1) space using Welford's algorithm.
-     */
+    @Synchronized
+    private fun ensureBaselineCacheLoaded() {
+        if (isCacheInitialized) return
+        try {
+            val db = readableDatabase
+            val cursor = db.rawQuery(
+                "SELECT $KEY_METRIC_NAME, $KEY_ROLLING_MEAN, $KEY_ROLLING_M2, $KEY_ROLLING_STD, $KEY_SAMPLE_COUNT, $KEY_LAST_UPDATED FROM $TABLE_PERSONAL_BASELINE",
+                null
+            )
+            cursor.use {
+                if (it.moveToFirst()) {
+                    do {
+                        val name = it.getString(0)
+                        baselineCache[name] = PersonalBaseline(
+                            metricName = name,
+                            rollingMean = it.getDouble(1),
+                            rollingM2 = it.getDouble(2),
+                            rollingStd = it.getDouble(3),
+                            sampleCount = it.getLong(4),
+                            lastUpdated = it.getLong(5)
+                        )
+                    } while (it.moveToNext())
+                }
+            }
+            isCacheInitialized = true
+        } catch (e: Exception) {
+            android.util.Log.w("RoomDatabase", "Failed to warm baseline cache: ${e.message}")
+        }
+    }
+
     @Synchronized
     fun recordMetricSample(metricName: String, value: Double): PersonalBaseline {
-        val db = writableDatabase
-        var current: PersonalBaseline? = null
+        ensureBaselineCacheLoaded()
 
-        val cursor = db.rawQuery(
-            "SELECT $KEY_METRIC_NAME, $KEY_ROLLING_MEAN, $KEY_ROLLING_M2, $KEY_ROLLING_STD, $KEY_SAMPLE_COUNT, $KEY_LAST_UPDATED FROM $TABLE_PERSONAL_BASELINE WHERE $KEY_METRIC_NAME = ?",
-            arrayOf(metricName)
-        )
-        if (cursor.moveToFirst()) {
-            current = PersonalBaseline(
-                metricName = cursor.getString(0),
-                rollingMean = cursor.getDouble(1),
-                rollingM2 = cursor.getDouble(2),
-                rollingStd = cursor.getDouble(3),
-                sampleCount = cursor.getLong(4),
-                lastUpdated = cursor.getLong(5)
-            )
-        }
-        cursor.close()
-
+        val current = baselineCache[metricName]
         val count = (current?.sampleCount ?: 0L) + 1L
         val oldMean = current?.rollingMean ?: 0.0
         val delta = value - oldMean
@@ -183,86 +275,86 @@ class RoomDatabase private constructor(private val context: Context) : SQLiteOpe
         val newStd = if (count > 1) kotlin.math.sqrt(newM2 / (count - 1)) else 0.0
         val now = System.currentTimeMillis()
 
-        val values = ContentValues().apply {
-            put(KEY_METRIC_NAME, metricName)
-            put(KEY_ROLLING_MEAN, newMean)
-            put(KEY_ROLLING_M2, newM2)
-            put(KEY_ROLLING_STD, newStd)
-            put(KEY_SAMPLE_COUNT, count)
-            put(KEY_LAST_UPDATED, now)
-        }
-        db.insertWithOnConflict(TABLE_PERSONAL_BASELINE, null, values, SQLiteDatabase.CONFLICT_REPLACE)
+        val updated = PersonalBaseline(metricName, newMean, newM2, newStd, count, now)
+        baselineCache[metricName] = updated
 
-        return PersonalBaseline(metricName, newMean, newM2, newStd, count, now)
+        dbScope.launch {
+            persistBaselineRow(updated)
+        }
+
+        return updated
     }
 
-    /**
-     * Retrieves the stored personal baseline for a given metric.
-     */
     @Synchronized
+    private fun persistBaselineRow(baseline: PersonalBaseline) {
+        try {
+            val db = writableDatabase
+            val values = ContentValues().apply {
+                put(KEY_METRIC_NAME, baseline.metricName)
+                put(KEY_ROLLING_MEAN, baseline.rollingMean)
+                put(KEY_ROLLING_M2, baseline.rollingM2)
+                put(KEY_ROLLING_STD, baseline.rollingStd)
+                put(KEY_SAMPLE_COUNT, baseline.sampleCount)
+                put(KEY_LAST_UPDATED, baseline.lastUpdated)
+            }
+            db.insertWithOnConflict(TABLE_PERSONAL_BASELINE, null, values, SQLiteDatabase.CONFLICT_REPLACE)
+        } catch (e: Exception) {
+            android.util.Log.w("RoomDatabase", "Async baseline persist error: ${e.message}")
+        }
+    }
+
     fun getPersonalBaseline(metricName: String): PersonalBaseline? {
-        val db = readableDatabase
-        val cursor = db.rawQuery(
-            "SELECT $KEY_METRIC_NAME, $KEY_ROLLING_MEAN, $KEY_ROLLING_M2, $KEY_ROLLING_STD, $KEY_SAMPLE_COUNT, $KEY_LAST_UPDATED FROM $TABLE_PERSONAL_BASELINE WHERE $KEY_METRIC_NAME = ?",
-            arrayOf(metricName)
-        )
-        var baseline: PersonalBaseline? = null
-        if (cursor.moveToFirst()) {
-            baseline = PersonalBaseline(
-                metricName = cursor.getString(0),
-                rollingMean = cursor.getDouble(1),
-                rollingM2 = cursor.getDouble(2),
-                rollingStd = cursor.getDouble(3),
-                sampleCount = cursor.getLong(4),
-                lastUpdated = cursor.getLong(5)
-            )
-        }
-        cursor.close()
-        return baseline
+        ensureBaselineCacheLoaded()
+        return baselineCache[metricName]
     }
 
-    /**
-     * Computes the statistical Z-score deviation: Z = (value - μ) / σ.
-     * Returns 0.0 if fewer than 5 samples have been recorded or if std dev is negligible.
-     */
-    @Synchronized
     fun calculateZScore(metricName: String, value: Double): Double {
-        val baseline = getPersonalBaseline(metricName) ?: return 0.0
+        ensureBaselineCacheLoaded()
+        val baseline = baselineCache[metricName] ?: return 0.0
         if (baseline.sampleCount < 5 || baseline.rollingStd <= 0.0001) {
             return 0.0
         }
         return (value - baseline.rollingMean) / baseline.rollingStd
     }
 
-    /**
-     * Retrieves all recorded baselines for context logging and synchronization.
-     */
     @Synchronized
-    fun getAllBaselines(): Map<String, PersonalBaseline> {
-        val map = mutableMapOf<String, PersonalBaseline>()
+    fun getSavedItems(category: String): List<Pair<String, String>> {
+        val items = mutableListOf<Pair<String, String>>()
         val db = readableDatabase
-        val cursor = db.rawQuery("SELECT $KEY_METRIC_NAME, $KEY_ROLLING_MEAN, $KEY_ROLLING_M2, $KEY_ROLLING_STD, $KEY_SAMPLE_COUNT, $KEY_LAST_UPDATED FROM $TABLE_PERSONAL_BASELINE", null)
-        if (cursor.moveToFirst()) {
-            do {
-                val name = cursor.getString(0)
-                map[name] = PersonalBaseline(
-                    metricName = name,
-                    rollingMean = cursor.getDouble(1),
-                    rollingM2 = cursor.getDouble(2),
-                    rollingStd = cursor.getDouble(3),
-                    sampleCount = cursor.getLong(4),
-                    lastUpdated = cursor.getLong(5)
-                )
-            } while (cursor.moveToNext())
+        db.rawQuery(
+            "SELECT $KEY_ITEM_TITLE, $KEY_ITEM_STATUS FROM $TABLE_APP_ITEMS WHERE $KEY_ITEM_CATEGORY = ? ORDER BY $KEY_ITEM_ID ASC",
+            arrayOf(category)
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                items.add(cursor.getString(0) to (cursor.getString(1) ?: "ACTIVE"))
+            }
         }
-        cursor.close()
-        return map
+        return items
     }
 
     @Synchronized
-    fun clearBaselines() {
-        val db = writableDatabase
-        db.delete(TABLE_PERSONAL_BASELINE, null, null)
+    fun addSavedItem(category: String, title: String, status: String = "ACTIVE") {
+        val values = ContentValues().apply {
+            put(KEY_ITEM_CATEGORY, category)
+            put(KEY_ITEM_TITLE, title)
+            put(KEY_ITEM_STATUS, status)
+            put(KEY_ITEM_CREATED_AT, System.currentTimeMillis())
+        }
+        writableDatabase.insert(TABLE_APP_ITEMS, null, values)
+    }
+
+    @Synchronized
+    fun removeSavedItem(category: String, title: String) {
+        writableDatabase.delete(
+            TABLE_APP_ITEMS,
+            "$KEY_ITEM_CATEGORY = ? AND $KEY_ITEM_TITLE = ?",
+            arrayOf(category, title)
+        )
+    }
+
+    @Synchronized
+    fun clearSavedItems(category: String) {
+        writableDatabase.delete(TABLE_APP_ITEMS, "$KEY_ITEM_CATEGORY = ?", arrayOf(category))
     }
 }
 
@@ -274,4 +366,3 @@ data class PersonalBaseline(
     val sampleCount: Long,
     val lastUpdated: Long
 )
-

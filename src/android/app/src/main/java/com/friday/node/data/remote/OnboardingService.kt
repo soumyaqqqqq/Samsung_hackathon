@@ -3,6 +3,7 @@ package com.friday.node.data.remote
 import android.content.Context
 import android.util.Log
 import com.friday.node.config.OnboardingConfigManager
+import com.friday.node.utils.CryptoUtils
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -67,9 +68,13 @@ class OnboardingService(
                 
                 val mediaType = "application/json; charset=utf-8".toMediaType()
                 val body = payload.toString().toRequestBody(mediaType)
+                val (authTs, authNonce, authSig) = CryptoUtils.signAuthHeadersWithNonce(context)
                 val request = Request.Builder()
                     .url(targetUrl)
                     .header("ngrok-skip-browser-warning", "true")
+                    .header("X-Friday-Timestamp", authTs)
+                    .header("X-Friday-Nonce", authNonce)
+                    .header("X-Friday-Signature", authSig)
                     .post(body)
                     .build()
                 

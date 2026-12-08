@@ -6,14 +6,14 @@ The system combines specialized AI agents for emotion analysis, memory retrieval
 
 ## 2.System Architecture
 
-![alt text](images/image6.png)
+![alt text](../images/image6.png)
 
 ## 3.Core Technical Innovation
 Instead of relying on a single LLM prompt, FRIDAY decomposes reasoning into specialized agents.
 
 
 
-![alt text](images/image7.png)
+![alt text](../images/image7.png)
 
 ## 4.Emotion Detection Engine
 
@@ -45,7 +45,7 @@ Rather than relying solely on global static thresholds, FRIDAY continuously comp
 - **OTP / Pin Redaction**: 4-8 digit security codes across all notifications are replaced with `[REDACTED_SECURITY_CODE]`.
 - **Domain-Only Web Trimming**: All paths, session tokens, and query parameters are stripped; address bar searches are suppressed to protect user privacy.
 
-![alt text](images/image8.png)
+![alt text](../images/image8.png)
 
 ## 5.Context Awareness Engine
 The Context Agent enriches raw sensor information.
@@ -58,14 +58,14 @@ The Context Agent enriches raw sensor information.
 5. Device Usage Pattern
 6. Active Domain Category (`DEVELOPMENT`, `PRODUCTIVITY`, `COMMUNICATION`, etc.)
 
-![alt text](images/image9.png)
+![alt text](../images/image9.png)
 
 ## 6. Semantic Memory System
 ### Long-Term Memory Architecture
 
 FRIDAY stores significant user episodes in a local ChromaDB vector database.
 
-![alt text](images/image10.png)
+![alt text](../images/image10.png)
 
 This allows FRIDAY to remember similar past situations and adapt recommendations accordingly.
 
@@ -83,7 +83,7 @@ The Burnout Agent predicts long-term fatigue risk.
 ### Formula:
 Burnout Score =0.40 × Sustained Stress+0.35 × Workload+0.15 × Social Pressure+0.10 × Recovery
 
-![alt text](images/image11.png)
+![alt text](../images/image11.png)
 
 ## 8. Wellbeing Monitoring
 
@@ -95,7 +95,7 @@ The Wellbeing Agent performs longitudinal emotional analysis.
 4. Burnout Signals
 5. Crisis Indicators
 
-![alt text](images/image12.png)
+![alt text](../images/image12.png)
 
 ## 9. Decision Intelligence Layer
 
@@ -140,7 +140,7 @@ Privacy Features:
 
 ## 11. Performance Metrics
 
-![alt text](images/image13.jpeg)
+![alt text](../images/image13.jpeg)
 
 ## 12.AI Models & Datasets
 Burnout Prediction Model<br>

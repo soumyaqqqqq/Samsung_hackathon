@@ -1,5 +1,4 @@
-# Friday : An Ambient Intelliegence
-
+# FRIDAY : An Ambient Intelligence
 
 * **Problem Number** — 5
 * **Problem Statement** — Designing Empathetic Intelligence User Experience for Everyday Life
@@ -10,139 +9,120 @@
 * **Demo Video** — https://www.youtube.com/watch?v=_jL1IqCfOOw
 * **Setup & Reproducibility Video** — https://youtu.be/uFKSZyt4N3U
 
-
 ## Project Overview
 
-**FRIDAY** is an ambient intelligence layer for Android that detects cognitive overload and burnout signals in real time — and responds by doing less, not more. Rather than adding another notification to an already overwhelmed user, FRIDAY enforces silence when it matters most.
-
-The system captures passive behavioral signals (typing speed, error rate, notification backlog, time-of-day, session length) and produces a continuous urgency score. When that score drops below a threshold, the system enters **empathetic silence** — deferring non-critical prompts, suppressing low-value alerts, and reducing interface friction.
+**FRIDAY** is an ambient intelligence layer spanning Android, a local Python FastAPI Compute Hub, and a Chrome extension. It detects cognitive overload and stress signals in real time — and responds by reducing interruptions rather than adding another alert. When urgency scores fall below threshold, the hub enforces **empathetic silence**; when scores rise above threshold, FRIDAY surfaces focused cards or activates the browser Focus Shield.
 
 ### Key technical differentiator
 
-A fine-tuned RoBERTa regression model replaces heuristic scoring entirely. Trained on synthetic Android telemetry mapped to a `[0, 1]` burnout score, the model runs on-device via ONNX Runtime — no cloud call, no latency, no data exfiltration. The decision to act or stay silent happens in under 80 ms.
-
-
+Real-time behavioral scoring pairs an on-device Android statistical Welford baseline + rule evaluator (`LocalFallbackEngine`) with deterministic multi-agent orchestration on the user's local Compute Hub. Crisis language (`crisis.py` / `CrisisDetector.kt`) is intercepted deterministically before any LLM call and immediately surfaces Tele-MANAS `14416` / emergency `112`.
 
 ## Project Artefacts
 
-* **Technical Documentation** — [docs/](./docs/) — architecture, agent design, API reference, and user guides
-* **Agentic Setup (read this first)** — [docs/ax.md](./docs/ax.md) — LangGraph orchestration, memory strategy, open-weight model choices, and implementation notes
-* **Source Code** — [src/](./src/) — Android app, FastAPI backend, Chrome Extension
+* **Source Code** — [src/](./src/) — Android app (`src/android/`), FastAPI Compute Hub (`src/backend/`), Chrome Extension (`src/laptop/`)
+* **Audit & Issue Tracker** — [docs/reviews/ISSUES.md](./docs/reviews/ISSUES.md)
+* **Technical Documentation** — [docs/README.md](./docs/README.md)
 
-### Models used
+### Models & Engines Used
 
-| Model | Role |
+| Component | Role |
 |---|---|
-| Fine-tuned RoBERTa (ours) | On-device burnout regression (ONNX) |
-| Phi-3 Mini | Offline mobile reasoning fallback |
-| Llama 3.1 8B | Backend orchestration and summarisation |
-| whisper.cpp | Zero-latency voice transcription (C++ binding) |
-| Coqui TTS | Empathetic voice output |
-| all-MiniLM-L6-v2 | Semantic embeddings for context retrieval |
-
-### Datasets used
-
-
-**Dataset published**: [Rabbit-bot/FRIDAY-Synthetic-Burnout-Telemetry](https://huggingface.co/) — Apache 2.0
-
-#### Reference Dataset
-
-| Dataset | Used for |
-|---|---|
-| WESAD | Physiological stress baseline |
-| StudentLife | Longitudinal burnout pattern reference |
-| SWELL-KW | Cognitive load and task-switch modeling |
-| ExtraSensory | Activity and context signal calibration |
-| FRIDAY Synthetic Telemetry (ours) | RoBERTa fine-tune training set |
-
- #### Due to permission requirement and dataset size we were unable use the above dataset.
-
-
----
+| On-Device Welford + Heuristic Evaluator (`LocalFallbackEngine`) | Offline/low-latency Android cognitive load scoring and flow-state detection |
+| Ollama (`llama3.1:8b` / `phi3:mini`, local LAN hub) | Empathetic text generation when stressed and local voice assistant replies |
+| whisper.cpp (`whisper-cli`) | Local C++ voice transcription (`Audio` -> `text`) with immediate staging cleanup |
+| ChromaDB | Local semantic workspace & episode memory store |
 
 ## Architecture
 
-FRIDAY is a three-layer distributed system designed so the critical path never leaves the device.
+FRIDAY runs on the user's own hardware (Android device + local Wi-Fi/loopback Compute Hub + Chrome Extension). See [docs/architecture/project_architecture.md](./docs/architecture/project_architecture.md) for detailed sequence diagrams and security boundaries.
+
+```mermaid
+flowchart LR
+    subgraph PHONE["Android Node (com.friday.node)"]
+        direction TB
+        UI["MainActivity + MainScreens<br/>Compose UI & Settings"]
+        FGS["FRIDAYForegroundService<br/>30/60/120s context loop"]
+        SENS["NotificationListener · AccessibilityService<br/>Privacy Guard & HealthKitManager"]
+        COB["ContextObjectBuilder"]
+        LFE["LocalFallbackEngine<br/>Welford baselines -> 14 features"]
+        MLA["On-Device ML: StressModel + OnlineTrainer<br/>14->16->8->1 MLP + Rank-4 LoRA"]
+        BRN["BurnoutLoraEngine (ONNX Runtime)<br/>RoBERTa-LoRA INT8"]
+        CD["CrisisDetector"]
+        CRY["CryptoUtils<br/>AES-256-GCM · HMAC-SHA256"]
+        ROOM[("RoomDatabase + SharedPreferences<br/>Offline queue & ml_samples/models")]
+        WSM["WebSocketManager + VoiceAssistant<br/>OkHttp + MediaRecorder"]
+        DM["DiscoveryManager<br/>mDNS _friday-hub._tcp"]
+    end
+
+    SPEC[/"friday_model_spec.json<br/>features · bands · base MLP + LoRA"/]
+
+    subgraph HUB["Local Compute Hub (FastAPI 0.0.0.0:8000)"]
+        direction TB
+        GATE{"Auth Gate<br/>Host · Origin · HMAC · default-secret check"}
+        MAIN["main.py<br/>HTTP/WS routes · ConnectionManager"]
+        ORC["Orchestrator<br/>Emotion · Memory · Context · Task<br/>Wellbeing · Burnout · Decision"]
+        MLH["ml/ features · train · store<br/>NumPy LoRA backprop + ONNX hub sync"]
+        CRS["crisis.py"]
+        SQL[("SQLiteStore<br/>Fernet-encrypted · WAL")]
+        CHR[("ChromaStore<br/>Semantic memory")]
+        ZC["zeroconf"]
+    end
+
+    subgraph EXT["Chrome MV3 Extension (src/laptop)"]
+        direction TB
+        BG["background.js<br/>alarms keepalive · WS"]
+        CS["content.js<br/>Shadow DOM · Focus Shield"]
+    end
+
+    subgraph LOCAL["Local Runtimes"]
+        OLL["Ollama<br/>llama3.1:8b / phi3:mini"]
+        WHI["whisper.cpp + ffmpeg"]
+    end
+
+    SENS --> FGS
+    UI --> WSM
+    FGS --> COB --> CRY --> WSM
+    FGS --> LFE --> CD
+    LFE --> MLA --> ROOM
+    FGS --> BRN
+    SPEC -. "bundled" .-> MLA
+    SPEC -. "loaded" .-> MLH
+    WSM <--> ROOM
+    ZC -. "mDNS advert" .-> DM
+    DM -- "ws://ip:port" --> WSM
+
+    WSM == "WS /ws/android (HMAC)<br/>ContextObject · ML_SAMPLES_SYNC · ML_RESET<br/>MODEL_UPDATE · FRIDAY_CARD" ==> GATE
+    WSM == "WS /ws/voice (X-Friday-Signature)" ==> GATE
+    BG == "WS /ws/laptop (Origin pinned)" ==> GATE
+
+    GATE --> MAIN
+    BG <--> CS
+    MAIN --> ORC & MLH & SQL & CHR & CRS & OLL & WHI
+    ORC --> SQL & CHR & OLL
+```
 
 ### Layer 1 — Signal capture & Privacy Guard (Android)
+- **Privacy Sanitizer (`FRIDAYNotificationListener`)**: Banking/authenticator/medical packages are suppressed locally (`[Private Notification]`); OTPs and verification pins are redacted; raw notification body text stays on-device while only metadata is streamed.
+- **Browser Privacy & App Context (`FRIDAYAccessibilityService`)**: Tracks switching cadence, typing inter-keystroke cadence, and non-incognito domain continuity while ignoring password fields and sensitive apps.
+- **Personal Baseline Engine & Encrypted Local DB**: SQLite stores personal rolling Welford baselines (`μ`, `σ`) and AES-256-GCM (`AndroidKeyStore`, with PBKDF2 migration support) encrypted offline event buffers.
+- **Health Connect & Battery Modes (`Ghost`, `Aware`, `Active`)**: Adapts polling/inference windows (120s / 60s / 30s) and disables heavy accessibility sensors under Ghost mode.
 
-`NotificationListenerService` and `AccessibilityService` collect behavioral telemetry under strict on-device privacy guarantees:
-- **Privacy Sanitizer**: Sensitive packages (banking, 2FA authenticators, health/fitness) have notification text completely suppressed (`[Private Notification]`). Real-time regex redaction eliminates OTPs and verification pins (`[REDACTED_SECURITY_CODE]`).
-- **Domain-Only URL Trimming**: Browser telemetry strips all paths, tracking tokens, and query parameters, retaining only root hosts and high-level productivity categories (`DEVELOPMENT`, `PRODUCTIVITY`, `COMMUNICATION`). Raw search queries are never logged.
-- **Personal Baseline Engine**: Local SQLite database tracks rolling mean ($\mu$) and standard deviation ($\sigma$) per user using Welford's algorithm ($O(1)$ space and time). Real-time stress scoring evaluates personal Z-score deviations instead of arbitrary static thresholds.
-- **Contextual Ambiguity Engine**: Differentiates stressful context-switching from productive deep-focus (`FLOW_STATE`) during development and research tasks.
-- **Storage & Battery Optimization**: Base APK is kept strictly under 50 MB (37 MB) via zero-download instant onboarding. The 2.3 GB Phi-3 Mini ONNX neural fallback is downloaded on-demand with explicit user consent over verified Hugging Face CDN channels. Three runtime power states (Ghost, Aware, Active) protect battery longevity.
+### Layer 2 — Intelligence & Security (FastAPI Compute Hub)
+- **Deterministic Agent Orchestration (`Orchestrator`)**: Routes `ContextObject` frames through `EmotionAgent`, `MemoryAgent`, `TaskAgent`, `ContextAgent`, `WellbeingAgent`, `BurnoutAgent`, `NotifAgent`, and `DecisionAgent`.
+- **Privacy & Integrity Controls**: Dedicated owner-only Fernet key encryption (`SQLiteStore`), HMAC-SHA256 canonical JSON frame signing (`ENFORCE_HMAC`), strict loopback/Host-validated local endpoints (`/api/my-data`, `/api/logs`, `/api/status`), bounded `/ws/voice` & `/api/transcribe` auth/size guards, and `DELETE /api/my-data` with WAL checkpoint + `VACUUM` + key rotation.
 
-### Layer 2 — Intelligence (Compute Hub)
-
-A FastAPI backend runs a LangGraph multi-agent pipeline with four specialized agents: Emotion, Burnout, Memory, and Context. Each agent processes its domain independently; a Fusion agent combines their outputs into a single intervention decision.
-
-### Layer 3 — Experience (Cross-device)
-
-A Chrome Extension connects to the Compute Hub over secure WebSockets. It uses an isolated Shadow DOM so it never interferes with the host page's styles or scripts. When the hub is unreachable, Phi-3 Mini activates locally via ONNX Runtime within 200 ms.
-
-
-## Measured performance
-
-| Metric | Result |
-|---|---|
-| Base APK install footprint | < 50 MB (37 MB) |
-| Burnout model inference latency | < 80 ms on-device |
-| Offline fallback activation time | < 200 ms |
-| Cross-device workflow handoff | < 1.2 s |
-| Additional battery consumption | < 3% |
-| RAM footprint (Android service) | ~45 MB |
-
-> *Figures measured on a Galaxy S23 (Snapdragon 8 Gen 2) running Android 14 with the compute hub on a local LAN.*
-
-
-## Key features
-
-**Privacy-first by design** — Strict notification suppression for banking/authenticators, universal OTP redaction, domain-only web context trimming, and AES-256 encrypted local storage. Behavioral telemetry never leaves the local network.
-
-**Empathetic Personal Baseline** — Replaces hardcoded stress assumptions with personalized Z-score deviation tracking using Welford's algorithm. Detects flow states during coding and research without generating false overload alerts.
-
-**Empathetic silence engine** — Instead of firing another notification, FRIDAY suppresses low-value interruptions when the user's burnout score exceeds a threshold. The system actively reduces cognitive load rather than contributing to it.
-
-**Zero-Download Instant Onboarding** — Lightweight installation (<50MB) with rule-based statistical intelligence ready immediately out of the box; heavy 2.3 GB neural weights downloaded on demand with user consent.
-
-**Semantic workspace memory** — ChromaDB stores vectorised session context so FRIDAY can restore a complex multi-tab workflow after a break without asking the user to reconstruct it manually.
-
-**Dynamic power states** — Three operating modes (Ghost, Aware, Active) trade capability for battery life based on user activity. Ghost Mode draws negligible power while still logging passive signals.
-
-## Innovation and impact
-
-### Why this is technically novel
-
-Most ambient intelligence systems are cloud-dependent — they offload inference to keep the device lightweight, at the cost of latency and privacy. FRIDAY inverts this: the critical scoring model runs entirely on-device via ONNX, while the cloud backend handles only non-urgent reasoning tasks. The result is a system that can make real-time decisions even in airplane mode.
-
-Using `whisper.cpp` C++ bindings eliminates Python GIL bottlenecks, achieving sub-second voice round-trips that pure Python implementations cannot match on mobile hardware.
-
-### Alignment with Samsung's ecosystem
-
-FRIDAY integrates naturally with Samsung Health SDK (physiological baselines), Galaxy Continuity (cross-device handoff), and Knox (enterprise security policy). The edge-compute architecture scales with device hardware — no server costs grow with user count.
-
-### Market context
-
-Digital wellness and productivity tooling for Gen Z is a $10B+ market with no dominant platform-level player. FRIDAY's competitive position is the combination of privacy-by-design and hardware-optimized local inference — neither of which generic cloud API products can replicate.
-
+### Layer 3 — Cross-Device Experience (Chrome Extension)
+- **Manifest V3 + Shadow DOM**: Isolates all sidebar and notification styling in a closed `shadowRoot`, synchronizes `MEDIA_HANDOFF`, `PAGE_HANDOFF`, `PENDING_HANDOFF`, and Focus Shield across active tabs via MV3 alarms keepalive, strips sensitive hosts and query tokens from continuity links, and validates all outbound URL schemes (`http`/`https`).
 
 ## Attribution
 
-Built from scratch using the following open-source technologies:
-
-* **ChromaDB** — local vector memory
-* **Ollama** — localized LLM serving
-* **whisper.cpp** — high-performance audio transcription
-* **ONNX Runtime** — on-device model inference
-* **Android Jetpack** — Room, WorkManager, Compose
-
+Built using open-source technologies:
+* **FastAPI & Uvicorn** — async Python hub & WebSocket runtime
+* **ChromaDB & SQLite** — local encrypted state & semantic memory
+* **Ollama** — local LLM serving
+* **whisper.cpp** — local C++ audio transcription
+* **Jetpack Compose & Health Connect** — modern Android UI and physiological signals
 
 ## License
 
 Apache License 2.0 — see [LICENSE](./LICENSE) for details.
-
-
-## Samsung EnnovateX 2026
-
-FRIDAY is a proof that ambient intelligence does not require surveillance. By keeping the decision loop on-device and enforcing silence as a first-class response, it demonstrates that empathetic AI means knowing when not to act — not just when to act faster.
